@@ -1,0 +1,15 @@
+[Unit]
+Description=Ultra-light LocalSend v2 receiver and discovery daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/send daemon
+Restart=on-failure
+RestartSec=2
+MemoryHigh=64M
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target
