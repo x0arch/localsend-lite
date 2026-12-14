@@ -1,9 +1,30 @@
 # localsend-lite
 
-Minimal pure C11 daemon and CLI implementing the [LocalSend](https://localsend.org/) v2.1 HTTPS/mTLS LAN transfer protocol, combined into a single `send` binary.
+Send a file from a Linux terminal to a phone on the same LAN. The `send` binary also receives files and clipboard content using the [LocalSend](https://localsend.org/) v2.1 protocol.
 
 > [!WARNING]
 > **Unofficial implementation:** This project is an independent implementation of the LocalSend v2.1 protocol and is not affiliated with or endorsed by the LocalSend project. It has not undergone a formal security audit; review the source code before relying on it in untrusted networks.
+
+## Send a file to a phone
+
+After [installation](#build-and-install), open LocalSend on the phone and keep its receive screen visible. Put both devices on the same trusted Wi-Fi network. For a one-time transfer, replace the example IP with the phone’s local IP and run the following in a scratch directory.
+
+```bash
+printf 'Hello from Linux\n' > hello.txt
+send hello.txt --to 192.168.1.42 --guest
+```
+
+Check the sender and file name on the phone, accept the transfer and open `hello.txt`. It should contain one line reading `Hello from Linux`. The `--guest` flag here applies to sending. There is no need to enable guest reception on the Linux machine.
+
+### Compatibility checks
+
+| Sender | Receiver | Result |
+|---|---|---|
+| Linux test client at `f13e59d` | Linux daemon at `f13e59d` | Passed on loopback with `make test`, including file upload and duplicate names |
+| Linux CLI | Official Android or iOS app | Awaiting a device test |
+| Official Android or iOS app | Linux daemon | Awaiting a device test |
+
+The protocol number is separate from the mobile app version. When reporting a device test, include the app version, OS version, transfer direction and whether the file opened correctly.
 
 ## Footprint
 
