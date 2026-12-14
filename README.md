@@ -1,6 +1,8 @@
 # localsend-lite
 
-Send a file from a Linux terminal to a phone on the same LAN. The `send` binary also receives files and clipboard content using the [LocalSend](https://localsend.org/) v2.1 protocol.
+A small Linux client for the [LocalSend](https://localsend.org/) v2.1 protocol. Send files or clipboard contents from the terminal and run `send daemon` to receive them.
+
+**Compatible with the official LocalSend CLI 1.19.1 on Linux.** [File transfers in both directions](#compatibility) passed a byte-for-byte comparison.
 
 > [!WARNING]
 > **Unofficial implementation:** This project is an independent implementation of the LocalSend v2.1 protocol and is not affiliated with or endorsed by the LocalSend project. It has not undergone a formal security audit; review the source code before relying on it in untrusted networks.
@@ -16,15 +18,17 @@ send hello.txt --to 192.168.1.42 --guest
 
 Check the sender and file name on the phone, accept the transfer and open `hello.txt`. It should contain one line reading `Hello from Linux`. The `--guest` flag here applies to sending. There is no need to enable guest reception on the Linux machine.
 
-### Compatibility checks
+## Compatibility
 
-| Sender | Receiver | Result |
-|---|---|---|
-| Linux test client at `f13e59d` | Linux daemon at `f13e59d` | Passed on loopback with `make test`, including file upload and duplicate names |
-| Linux CLI | Official Android or iOS app | Awaiting a device test |
-| Official Android or iOS app | Linux daemon | Awaiting a device test |
+| Sender | Receiver | Verified |
+| --- | --- | --- |
+| `localsend-lite` | [Official CLI 1.19.1](https://github.com/localsend/localsend/releases/tag/v1.19.1) | File sent with `--guest` and accepted in the official CLI |
+| Official CLI 1.19.1 | `localsend-lite` | File received by `send daemon` with temporary guest reception |
+| `localsend-lite` | `localsend-lite` | Loopback tests cover uploads and duplicate filenames (`make test`) |
 
-The protocol number is separate from the mobile app version. When reporting a device test, include the app version, OS version, transfer direction and whether the file opened correctly.
+The cross-client test used two isolated Linux network namespaces connected by a virtual Ethernet pair. Each sender targeted the other endpoint by IP. Both received files matched the original 64 KiB binary file byte for byte.
+
+This test covers Linux file transfers. Android, iOS, pairing and clipboard exchange were outside this test.
 
 ## Footprint
 
