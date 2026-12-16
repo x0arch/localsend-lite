@@ -457,21 +457,34 @@ int ls_remove_trusted(LsCrypto *c, const char *query) {
 bool ls_crypto_init(LsCrypto *c, bool need_server_ctx, bool need_client_ctx) {
     memset(c, 0, sizeof(*c));
     const char *cfg_override = getenv("LOCALSEND_LITE_CONFIG");
+    int len;
     if (cfg_override && *cfg_override) {
-        snprintf(c->config_dir, sizeof(c->config_dir), "%s", cfg_override);
+        len = snprintf(c->config_dir, sizeof(c->config_dir), "%s", cfg_override);
     } else {
         const char *xdg = getenv("XDG_CONFIG_HOME");
         const char *home = getenv("HOME");
         if (xdg && *xdg) {
-            snprintf(c->config_dir, sizeof(c->config_dir), "%s/localsend-lite", xdg);
+            len = snprintf(c->config_dir, sizeof(c->config_dir), "%s/localsend-lite", xdg);
         } else if (home && *home) {
-            snprintf(c->config_dir, sizeof(c->config_dir), "%s/.config/localsend-lite", home);
+            len = snprintf(c->config_dir, sizeof(c->config_dir), "%s/.config/localsend-lite", home);
         } else {
             return false;
         }
     }
-    mkdir(c->config_dir, 0700);
-    chmod(c->config_dir, 0700);
+    if (len <= 0 || (size_t)len >= sizeof(c->config_dir)) return false;
+    /* A fresh home may not have a configuration directory yet. */
+    if (mkdir(c->config_dir, 0700) != 0 && errno != EEXIST) {
+        if (errno != ENOENT) return false;
+        for (char *p = c->config_dir + 1; *p; ++p) {
+            if (*p != '/') continue;
+            *p = '\0';
+            int rc = mkdir(c->config_dir, 0700);
+            *p = '/';
+            if (rc != 0 && errno != EEXIST) return false;
+        }
+        if (mkdir(c->config_dir, 0700) != 0 && errno != EEXIST) return false;
+    }
+    if (chmod(c->config_dir, 0700) != 0) return false;
 
     snprintf(c->cert_path, sizeof(c->cert_path), "%s/cert.pem", c->config_dir);
     snprintf(c->key_path, sizeof(c->key_path), "%s/key.pem", c->config_dir);

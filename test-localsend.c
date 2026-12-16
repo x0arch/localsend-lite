@@ -72,7 +72,7 @@ static void test_crypto_mtls_and_daemon_roundtrip(void) {
     assert(mkdtemp(tmp_dir) != NULL);
 
     char cfg_dir[512], untrusted_cfg[512], dl_dir[512], sock_path[512];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", tmp_dir);
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/.config/localsend-lite", tmp_dir);
     snprintf(untrusted_cfg, sizeof(untrusted_cfg), "%s/untrusted_cfg", tmp_dir);
     snprintf(dl_dir, sizeof(dl_dir), "%s/dl", tmp_dir);
     snprintf(sock_path, sizeof(sock_path), "%s/ls.sock", tmp_dir);
@@ -81,9 +81,12 @@ static void test_crypto_mtls_and_daemon_roundtrip(void) {
     setenv("LOCALSEND_LITE_FLUTTER_PREFS", "/nonexistent/prefs.json", 1);
 
     /* Trusted identity (shared with daemon for self-test) */
-    setenv("LOCALSEND_LITE_CONFIG", cfg_dir, 1);
+    unsetenv("LOCALSEND_LITE_CONFIG");
+    unsetenv("XDG_CONFIG_HOME");
+    setenv("HOME", tmp_dir, 1);
     LsCrypto cli_crypto;
     assert(ls_crypto_init(&cli_crypto, false, true));
+    assert(strcmp(cli_crypto.config_dir, cfg_dir) == 0);
     assert(strlen(cli_crypto.fingerprint) == 64);
     assert(ls_add_trusted_fp(&cli_crypto, cli_crypto.fingerprint, "Trusted Self"));
 
