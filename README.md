@@ -1,15 +1,27 @@
-# localsend-lite
+<h1 align="center">LocalSend Lite</h1>
 
-A small Linux client for the [LocalSend](https://localsend.org/) v2.1 protocol. Send files or clipboard contents from the terminal and run `send daemon` to receive them.
+<p align="center">
+  Send files from the Linux terminal to a nearby LocalSend device.
+</p>
 
-**Compatible with the official LocalSend CLI 1.19.1 on Linux.** [File transfers in both directions](#compatibility) passed a byte-for-byte comparison.
+<p align="center">
+  <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-linux-x86_64.tar.gz"><b>Linux x86_64 (.tar.gz)</b></a> ·
+  <a href="https://github.com/x0arch/localsend-lite/releases">All downloads</a>
+</p>
+
+<p align="center">
+  <a href="#install-the-linux-binary">Install</a> ·
+  <a href="#compatibility">Compatibility</a> ·
+  <a href="LICENSE">License</a> ·
+  <a href="https://github.com/x0arch/localsend-lite/issues">Report an issue</a>
+</p>
 
 > [!WARNING]
-> **Unofficial implementation:** This project is an independent implementation of the LocalSend v2.1 protocol and is not affiliated with or endorsed by the LocalSend project. It has not undergone a formal security audit; review the source code before relying on it in untrusted networks.
+> **Unofficial implementation:** This project is an independent implementation of the LocalSend v2.1 protocol and is not affiliated with or endorsed by the LocalSend project. It has not undergone a formal security audit. Review the source code before relying on it in untrusted networks.
 
 ## Send a file to a phone
 
-After [installation](#build-and-install), open LocalSend on the phone and keep its receive screen visible. Put both devices on the same trusted Wi-Fi network. For a one-time transfer, replace the example IP with the phone’s local IP and run the following in a scratch directory.
+After [installation](#install-the-linux-binary), open LocalSend on the phone and keep its receive screen visible. Put both devices on the same trusted Wi-Fi network. For a one-time transfer, replace the example IP with the phone’s local IP and run the following in a scratch directory.
 
 ```bash
 printf 'Hello from Linux\n' > hello.txt
@@ -17,6 +29,18 @@ send hello.txt --to 192.168.1.42 --guest
 ```
 
 Check the sender and file name on the phone, accept the transfer and open `hello.txt`. It should contain one line reading `Hello from Linux`. The `--guest` flag here applies to sending. There is no need to enable guest reception on the Linux machine.
+
+## Install the Linux binary
+
+The x86_64 archive is built on Ubuntu 24.04 and uses glibc and OpenSSL 3. It includes the executable, this guide, the license and an optional systemd user unit.
+
+```bash
+tar -xzf localsend-lite-linux-x86_64.tar.gz
+install -Dm755 localsend-lite/send ~/.local/bin/send
+~/.local/bin/send --help
+```
+
+Put `~/.local/bin` on your PATH to run `send` from any directory. For other environments, [build locally](#build-and-install).
 
 ## Compatibility
 
@@ -30,7 +54,8 @@ The cross-client test used two isolated Linux network namespaces connected by a 
 
 This test covers Linux file transfers. Android, iOS, pairing and clipboard exchange were outside this test.
 
-## Footprint
+<details>
+<summary>Binary size and idle memory usage</summary>
 
 Measured on Linux x86_64 with OpenSSL 3 (`-O2 -flto=auto -Wl,--gc-sections -s`):
 
@@ -39,6 +64,8 @@ Measured on Linux x86_64 with OpenSSL 3 (`-O2 -flto=auto -Wl,--gc-sections -s`):
 | Stripped binary (`send`) | `118,320 B` (`115.5 KiB`) | `wc -c send` |
 | Idle daemon PSS | `~1.9 MB` (`1,888 kB`) | `/proc/<pid>/smaps_rollup` |
 | Idle daemon `Private_Dirty` | `~704 kB` | `/proc/<pid>/smaps_rollup` |
+
+</details>
 
 ## Security Model
 
