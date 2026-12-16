@@ -6,18 +6,18 @@
 
 <p align="center">
   <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-linux-x86_64.tar.gz"><b>Linux x86_64 (.tar.gz)</b></a> ·
-  <a href="https://github.com/x0arch/localsend-lite/releases">All downloads</a>
+  <a href="https://github.com/x0arch/localsend-lite/releases">All&nbsp;downloads</a>
 </p>
 
 <p align="center">
   <a href="#install-the-linux-binary">Install</a> ·
   <a href="#compatibility">Compatibility</a> ·
   <a href="LICENSE">License</a> ·
-  <a href="https://github.com/x0arch/localsend-lite/issues">Report an issue</a>
+  <a href="https://github.com/x0arch/localsend-lite/issues">Issues</a>
 </p>
 
 > [!WARNING]
-> **Unofficial implementation:** This project is an independent implementation of the LocalSend v2.1 protocol and is not affiliated with or endorsed by the LocalSend project. It has not undergone a formal security audit. Review the source code before relying on it in untrusted networks.
+> **Unofficial implementation:** This independent LocalSend v2.1 client has no affiliation with the LocalSend project and has not undergone a formal security audit. Use a trusted network.
 
 ## Send a file to a phone
 
