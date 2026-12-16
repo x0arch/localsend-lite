@@ -1,0 +1,29 @@
+pkgname=localsend-lite
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Unofficial terminal client for the LocalSend protocol'
+arch=(x86_64)
+url='https://github.com/x0arch/localsend-lite'
+license=(MIT)
+depends=(openssl glibc)
+optdepends=('wl-clipboard: clipboard access on Wayland'
+            'xclip: clipboard access on X11'
+            'libnotify: desktop notifications')
+options=('!debug')
+
+build() {
+    cd "$startdir/../.."
+    make
+}
+
+check() {
+    cd "$startdir/../.."
+    make test
+}
+
+package() {
+    cd "$startdir/../.."
+    make install PREFIX=/usr DESTDIR="$pkgdir"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    bash packaging/install-service.sh "$pkgdir"
+}

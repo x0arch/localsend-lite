@@ -5,7 +5,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-linux-x86_64.tar.gz"><b>Linux x86_64 (.tar.gz)</b></a> ·
+  <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-x86_64.pkg.tar.zst"><b>Arch Linux</b></a> ·
+  <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-amd64.deb"><b>Debian 13 / Ubuntu 24.04</b></a> ·
+  <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-fedora-44-x86_64.rpm"><b>Fedora 44</b></a><br>
+  <a href="https://github.com/x0arch/localsend-lite/releases/latest/download/localsend-lite-linux-x86_64.tar.gz">Linux x86_64 (.tar.gz)</a> ·
   <a href="https://github.com/x0arch/localsend-lite/releases">All&nbsp;downloads</a>
 </p>
 
@@ -31,6 +34,18 @@ send hello.txt --to 192.168.1.42 --guest
 Check the sender and file name on the phone, accept the transfer and open `hello.txt`. It should contain one line reading `Hello from Linux`. The `--guest` flag here applies to sending. There is no need to enable guest reception on the Linux machine.
 
 ## Install the Linux binary
+
+Download the package for your x86_64 system. Run one command in the download directory.
+
+| Distribution | Install |
+| --- | --- |
+| Arch Linux | `sudo pacman -U ./localsend-lite-x86_64.pkg.tar.zst` |
+| Debian 13 or Ubuntu 24.04 | `sudo apt install ./localsend-lite-amd64.deb` |
+| Fedora 44 | `sudo dnf install ./localsend-lite-fedora-44-x86_64.rpm` |
+
+Packages install `/usr/bin/send` and an optional user service. Run `send --help` to check the installation. A previous `~/.local/bin/send` can take priority in your PATH.
+
+### Manual installation
 
 The x86_64 archive is built on Ubuntu 24.04 and uses glibc and OpenSSL 3. It includes the executable, this guide, the license and an optional systemd user unit.
 
@@ -97,7 +112,9 @@ This installs the `send` binary to `~/.local/bin/send` (default `PREFIX=/usr/loc
 
 ### systemd User Service
 
-An example user unit is included at [`packaging/systemd/localsend-lite.service`](packaging/systemd/localsend-lite.service):
+Distribution packages already include the unit. To start it, run `systemctl --user daemon-reload` and `systemctl --user enable --now localsend-lite.service`.
+
+For manual installation under `~/.local`, an example user unit is included at [`packaging/systemd/localsend-lite.service`](packaging/systemd/localsend-lite.service):
 
 ```bash
 install -Dm644 packaging/systemd/localsend-lite.service ~/.config/systemd/user/localsend-lite.service

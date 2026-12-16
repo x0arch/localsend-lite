@@ -32,10 +32,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential libssl-dev
           make
           make test
-          mkdir localsend-lite
+          bash packaging/debian/build.sh dist
+          mkdir -p localsend-lite/packaging
           cp send README.md LICENSE VERSION localsend-lite/
-          cp -R packaging localsend-lite/
+          cp -R packaging/systemd localsend-lite/packaging/
           tar -czf dist/localsend-lite-linux-x86_64.tar.gz localsend-lite
+
+      - name: Verify the same deb on Ubuntu 24.04 and Debian 13
+        run: |
+          for os in ubuntu:24.04 debian:13-slim; do
+            docker run --rm -i -v "$PWD/dist:/dist:ro" "$os" bash -eu <<'TEST'
+          apt-get update
+          apt-get install -y --no-install-recommends /dist/*.deb
+          /usr/bin/send --help
+          grep -Fx 'ExecStart=/usr/bin/send daemon' /usr/lib/systemd/user/localsend-lite.service
+          TEST
+          done
 
       - name: Check the extracted binary without development packages
         run: |
@@ -49,18 +61,82 @@ jobs:
           ./send --help
           TEST
 
-      - name: Generate checksums
-        working-directory: dist
-        run: sha256sum * > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-original
+          path: dist/
+          if-no-files-found: error
+
+  arch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and test as an unprivileged user on Arch
+        run: |
+          mkdir dist
+          docker run --rm -i -v "$PWD:/source:ro" -v "$PWD/dist:/out" archlinux:base-devel bash -eu <<'ARCH'
+          pacman -Syu --noconfirm --needed openssl
+          useradd -m builder
+          cp -R /source /build
+          chown -R builder:builder /build
+          cd /build/packaging/arch
+          test "$(sed -n 's/^pkgver=//p' PKGBUILD)" = "$(cat ../../VERSION)"
+          runuser -u builder -- makepkg --clean
+          cp localsend-lite-*-x86_64.pkg.tar.zst /out/localsend-lite-x86_64.pkg.tar.zst
+          ARCH
+
+      - name: Install on a clean Arch system
+        run: |
+          docker run --rm -i -v "$PWD/dist:/dist:ro" archlinux:base bash -eu <<'ARCH'
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm /dist/*.pkg.tar.zst
+          /usr/bin/send --help
+          grep -Fx 'ExecStart=/usr/bin/send daemon' /usr/lib/systemd/user/localsend-lite.service
+          ARCH
 
       - uses: actions/upload-artifact@v4
         with:
-          name: packages
+          name: packages-arch
+          path: dist/
+          if-no-files-found: error
+
+  fedora:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and test the Fedora 44 RPM
+        run: |
+          mkdir dist
+          version=$(cat VERSION)
+          git archive --prefix="localsend-lite-$version/" --format=tar.gz HEAD > "localsend-lite-$version.tar.gz"
+          docker run --rm -i -v "$PWD:/source:ro" -v "$PWD/dist:/out" fedora:44 bash -eu <<'RPM'
+          dnf install -y --setopt=install_weak_deps=False gcc make openssl-devel rpm-build tar gzip
+          rpmbuild -bb --define "app_version $(cat /source/VERSION)" --define "_sourcedir /source" /source/packaging/fedora/localsend-lite.spec
+          cp /root/rpmbuild/RPMS/x86_64/localsend-lite-*.rpm /out/localsend-lite-fedora-44-x86_64.rpm
+          RPM
+
+      - name: Install on a clean Fedora system
+        run: |
+          docker run --rm -i -v "$PWD/dist:/dist:ro" fedora:44 bash -eu <<'RPM'
+          dnf install -y --setopt=install_weak_deps=False /dist/*.rpm
+          /usr/bin/send --help
+          grep -Fx 'ExecStart=/usr/bin/send daemon' /usr/lib/systemd/user/localsend-lite.service
+          RPM
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-fedora
           path: dist/
           if-no-files-found: error
 
   draft:
-    needs: build
+    needs: [build, arch, fedora]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -68,18 +144,20 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: packages
+          pattern: packages-*
+          merge-multiple: true
           path: dist
       - name: Verify and stage release for review
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          sha256sum * > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes --notes-file - <<'NOTES'
           LocalSend Lite for Linux x86_64 sends and receives files from the terminal.
-          Built on Ubuntu 24.04 with glibc and OpenSSL 3. Extract the archive and run
+          Packages support Arch Linux, Debian 13, Ubuntu 24.04 and Fedora 44. For manual installation, extract the archive and run
           `install -Dm755 localsend-lite/send ~/.local/bin/send`. See the bundled README for optional clipboard helpers.
           This is an unofficial implementation. Use a trusted network.
 
