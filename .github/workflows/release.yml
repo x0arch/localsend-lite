@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check project version and tag
+        shell: bash
+        run: |
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          fi
+          mkdir dist
+
+      - name: Build and test on Ubuntu 24.04
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libssl-dev
+          make
+          make test
+          mkdir localsend-lite
+          cp send README.md LICENSE VERSION localsend-lite/
+          cp -R packaging localsend-lite/
+          tar -czf dist/localsend-lite-linux-x86_64.tar.gz localsend-lite
+
+      - name: Check the extracted binary without development packages
+        run: |
+          docker run --rm -i -v "$PWD/dist:/dist:ro" ubuntu:24.04 bash -eu <<'TEST'
+          apt-get update
+          apt-get install -y --no-install-recommends libssl3t64
+          tar -xzf /dist/localsend-lite-linux-x86_64.tar.gz
+          cd localsend-lite
+          test -s README.md
+          test -s packaging/systemd/localsend-lite.service
+          ./send --help
+          TEST
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Verify and stage release for review
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes --notes-file - <<'NOTES'
+          LocalSend Lite for Linux x86_64 sends and receives files from the terminal.
+          Built on Ubuntu 24.04 with glibc and OpenSSL 3. Extract the archive and run
+          `install -Dm755 localsend-lite/send ~/.local/bin/send`. See the bundled README for optional clipboard helpers.
+          This is an unofficial implementation. Use a trusted network.
+
+          Check the downloaded files with `sha256sum -c SHA256SUMS.txt --ignore-missing`.
+          NOTES
