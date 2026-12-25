@@ -1105,9 +1105,25 @@ static int cmd_autostart(int argc, char **argv) {
                 bg_argv[bg_argc] = NULL;
                 int64_t bg_pid = 0;
                 if (ls_spawn_background_daemon(bg_argc, bg_argv, skip_idx, &bg_pid)) {
-                    ls_printf(LS_TR("Фоновый приёмник запущен (PID %lld).\n",
-                                    "Background receiver started (PID %lld).\n"),
-                              (long long)bg_pid);
+                    bool ready = false;
+                    for (int w = 0; w < 100; w++) {
+                        char *probe = ls_ipc_query(sock_path, "STATUS");
+                        if (probe) {
+                            free(probe);
+                            ready = true;
+                            break;
+                        }
+                        ls_sleep_ms(50);
+                    }
+                    if (ready) {
+                        ls_printf(LS_TR("Фоновый приёмник запущен (PID %lld).\n",
+                                        "Background receiver started (PID %lld).\n"),
+                                  (long long)bg_pid);
+                    } else {
+                        ls_eprintf(LS_TR("Предупреждение: фоновый процесс (PID %lld) не отвечает — возможно, порт занят.\n",
+                                         "Warning: background receiver (PID %lld) did not respond — port may be in use.\n"),
+                                   (long long)bg_pid);
+                    }
                 }
             }
         }
@@ -1142,6 +1158,53 @@ static int cmd_autostart(int argc, char **argv) {
     return 2;
 }
 
+static int cmd_install(int argc, char **argv) {
+    const char *extra_argv[16];
+    int extra_argc = 0;
+    for (int i = 2; i < argc; i++) {
+        if ((strcmp(argv[i], "--dir") == 0 || strcmp(argv[i], "--port") == 0 ||
+             strcmp(argv[i], "--alias") == 0) && i + 1 < argc) {
+            if (extra_argc + 2 <= 16) {
+                extra_argv[extra_argc++] = argv[i];
+                extra_argv[extra_argc++] = argv[i + 1];
+            }
+            i++;
+        } else {
+            ls_eprintf(LS_TR("send install: неизвестный или неполный флаг %s\n",
+                             "send install: unknown or incomplete flag %s\n"),
+                       argv[i]);
+            return 2;
+        }
+    }
+    char installed[1024] = "", detail[640] = "";
+    if (!ls_install_self(extra_argc, extra_argv, installed, sizeof(installed), detail, sizeof(detail))) {
+        ls_eprintf(LS_TR("send: ошибка установки (%s)\n", "send: install failed (%s)\n"),
+                   detail[0] ? detail : "error");
+        return 1;
+    }
+    ls_printf(LS_TR("Установлено: %s\n", "Installed: %s\n"), installed);
+    if (detail[0]) ls_printf("%s\n", detail);
+#ifdef _WIN32
+    ls_printf("%s\n", LS_TR("Готово! Скачанную папку можно удалить. В новом окне cmd/PowerShell команда `send` доступна везде.",
+                            "Done! You can delete the downloaded folder. Open a new cmd/PowerShell window to run `send` anywhere."));
+#else
+    ls_printf("%s\n", LS_TR("Готово! Скачанную папку можно удалить и запускать `send` из любого каталога.",
+                            "Done! You can delete the downloaded folder and run `send` from any directory."));
+#endif
+    return 0;
+}
+
+static int cmd_uninstall(void) {
+    char detail[640] = "";
+    if (!ls_uninstall_self(detail, sizeof(detail))) {
+        ls_eprintf(LS_TR("send: ошибка удаления (%s)\n", "send: uninstall failed (%s)\n"),
+                   detail[0] ? detail : "error");
+        return 1;
+    }
+    ls_printf(LS_TR("Удалено: %s\n", "Uninstalled: %s\n"), detail);
+    return 0;
+}
+
 static void print_usage(void) {
     if (ls_is_ru()) {
         ls_printf(
@@ -1156,9 +1219,10 @@ static void print_usage(void) {
             "  send pair               привязать новое устройство (окно 3 мин)\n"
             "  send guest [мин]        временный приём без привязки (3..15 мин)\n"
             "  send untrust <имя>      удалить устройство из доверенных\n"
+            "  send install / uninstall установить в PATH + автозапуск / удалить\n"
             "  send autostart [on|off] автозапуск фонового приёмника при входе\n"
+            "  send start / stop       запустить или остановить приёмник в фоне\n"
             "  send daemon [-d]        запустить приёмник (--port, --dir, --alias)\n"
-            "  send stop               остановить фоновый приёмник\n"
             "Флаг --guest позволяет разово отправить файл чужому устройству.\n");
     } else {
         ls_printf(
@@ -1173,15 +1237,86 @@ static void print_usage(void) {
             "  send pair               pair a new device (3-minute window)\n"
             "  send guest [min]        toggle temporary untrusted receive (3..15m)\n"
             "  send untrust <name>     remove matching entries from trusted.conf\n"
+            "  send install / uninstall install into PATH + autostart / uninstall\n"
             "  send autostart [on|off] manage login autostart (Run/launchd/systemd)\n"
-            "  send daemon [-d]        run receiver (-d, --port, --dir, --alias)\n"
-            "  send stop               stop running background receiver\n"
+            "  send start / stop       start or stop background receiver\n"
+            "  send daemon [-d]        run receiver (--port, --dir, --alias)\n"
             "Note: --guest sends once to an unpaired device without pairing.\n");
     }
 }
 
+static int run_interactive_launcher(const char *argv0) {
+    char sock_path[512];
+    ls_default_sock_path(sock_path, sizeof(sock_path));
+
+    ls_printf("LocalSend Lite\n\n");
+    print_usage();
+
+    LsCrypto crypto;
+    bool has_crypto = ls_crypto_init(&crypto, false, false);
+    if (has_crypto) {
+        ls_printf("\n");
+        cmd_status(&crypto, sock_path);
+    }
+
+    while (true) {
+        ls_printf(LS_TR(
+            "\nДействия:\n"
+            "  1) Установить `send` в систему (PATH + автозапуск + запуск в фоне)\n"
+            "  2) Привязать устройство (pair, 3 мин)\n"
+            "  3) Гостевой режим (guest, вкл/выкл)\n"
+            "  4) История передач (history)\n"
+            "  5) Показать статус (status)\n"
+            "  6) Удалить из системы и автозапуска (uninstall)\n"
+            "  Enter) Выход\n"
+            "Выбор: ",
+            "\nQuick actions:\n"
+            "  1) Install `send` globally (PATH + autostart + start receiver)\n"
+            "  2) Pair a new device (3 min window)\n"
+            "  3) Toggle guest receive mode (3 min)\n"
+            "  4) Show transfer history\n"
+            "  5) Show status\n"
+            "  6) Uninstall (remove PATH, autostart, and binary)\n"
+            "  Enter) Exit\n"
+            "Choice: "));
+
+        char line[64];
+        if (!ls_readline(line, sizeof(line))) break;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\r' || *p == '\n' || *p == '0' || *p == 'q' || *p == 'Q') {
+            break;
+        }
+        ls_printf("\n");
+        if (*p == '1') {
+            char *a[] = { (char *)argv0, "install", NULL };
+            cmd_install(2, a);
+        } else if (*p == '2') {
+            cmd_pair(sock_path);
+        } else if (*p == '3') {
+            cmd_guest(sock_path, NULL);
+        } else if (*p == '4' && has_crypto) {
+            char *a[] = { (char *)argv0, "history", "20", NULL };
+            cmd_history(&crypto, 3, a);
+        } else if (*p == '5' && has_crypto) {
+            cmd_status(&crypto, sock_path);
+        } else if (*p == '6') {
+            cmd_uninstall();
+        } else {
+            ls_printf("%s\n", LS_TR("Введи цифру 1-6 или Enter для выхода.",
+                                    "Enter 1-6 or press Enter to exit."));
+        }
+    }
+
+    if (has_crypto) ls_crypto_free(&crypto);
+    return 0;
+}
+
 int ls_client_main(int argc, char **argv) {
     if (argc < 2) {
+        if (ls_launched_standalone_console()) {
+            return run_interactive_launcher(argv[0]);
+        }
         print_usage();
         return 1;
     }
@@ -1189,6 +1324,14 @@ int ls_client_main(int argc, char **argv) {
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0) {
         print_usage();
         return 0;
+    }
+
+    if (strcmp(argv[1], "install") == 0) {
+        return cmd_install(argc, argv);
+    }
+
+    if (strcmp(argv[1], "uninstall") == 0) {
+        return cmd_uninstall();
     }
 
     if (strcmp(argv[1], "autostart") == 0) {

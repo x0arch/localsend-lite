@@ -87,15 +87,15 @@ To build from source on macOS, see [Build and Install](#build-and-install).
 
 ### Windows (x86_64)
 
-Extract `localsend-lite-windows-x86_64.zip`. `send.exe` is a single native Win32 executable (statically linked with OpenSSL 3 — zero extra runtime DLLs), with full UTF-8 console output via `WriteConsoleW`, Win32 clipboard (`CF_UNICODETEXT`/`CF_HDROP`/`PNG`), and tray notifications that open the received file/folder in Explorer on click:
+Extract `localsend-lite-windows-x86_64.zip`. `send.exe` is a single native Win32 executable (statically linked with OpenSSL 3 — zero extra runtime DLLs), with full UTF-8 console output via `WriteConsoleW`, Win32 clipboard (`CF_UNICODETEXT`/`CF_HDROP`/`PNG`), and tray notifications that open the received file/folder in Explorer on click.
+
+Either **double-click `send.exe`** and press `1` in the launcher menu, or run from PowerShell / `cmd.exe`:
 
 ```powershell
-.\send.exe --help
-.\send.exe autostart on      # adds HKCU\...\Run entry and starts background receiver without a console window
-.\send.exe status
+.\send.exe install           # copies to %LOCALAPPDATA%\Programs\localsend-lite, adds to PATH, enables autostart & starts receiver
 ```
 
-An optional helper script is also included at [`packaging/windows/install-autostart.ps1`](packaging/windows/install-autostart.ps1).
+After installation you can delete the downloaded zip/folder and run `send` (`send status`, `send pair`, `send file.txt`, `send uninstall`) from any new terminal window. An optional helper script is also included at [`packaging/windows/install-autostart.ps1`](packaging/windows/install-autostart.ps1).
 
 ## Autostart and Background Receiver
 
@@ -110,7 +110,7 @@ An optional helper script is also included at [`packaging/windows/install-autost
 You can pass custom receiver options (`--dir`, `--port`, `--alias`) directly to `send autostart on` (arguments with spaces are properly quoted on all three OSes), or run the background daemon manually:
 
 ```bash
-send daemon -d        # detach into background (CREATE_NO_WINDOW on Windows, setsid on POSIX)
+send start            # start background receiver and return prompt (same as `send daemon -d`)
 send status           # verify PID, port, autostart, history counters, and RAM usage
 send stop             # gracefully stop the background receiver via authenticated local IPC
 ```
@@ -252,9 +252,10 @@ send trust              list trusted fingerprints (trusted.conf)
 send pair               pair a new device (3-minute window)
 send guest [min]        toggle temporary untrusted receive (3..15m)
 send untrust <name>     remove matching entries from trusted.conf
+send install / uninstall install into PATH + autostart / uninstall
 send autostart [on|off] manage login autostart (Run/launchd/systemd)
-send daemon [-d]        run receiver (-d, --port, --dir, --alias)
-send stop               stop running background receiver
+send start / stop       start or stop background receiver
+send daemon [-d]        run receiver (--port, --dir, --alias)
 ```
 
 Use `--guest` when sending once to an unpaired device without modifying `trusted.conf`.

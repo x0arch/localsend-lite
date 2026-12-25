@@ -61,6 +61,7 @@ void ls_printf(const char *fmt, ...) LS_PRINTF_FMT(1, 2);
 void ls_eprintf(const char *fmt, ...) LS_PRINTF_FMT(1, 2);
 bool ls_readline(char *buf, size_t sz);
 bool ls_stdin_is_tty(void);
+bool ls_launched_standalone_console(void);
 
 /* ---- Portable string & time helpers ---- */
 int ls_strcasecmp(const char *a, const char *b);
@@ -84,11 +85,16 @@ bool ls_get_memory_summary(int64_t pid, bool is_self, char *out, size_t out_sz);
 bool ls_detach_console_if_needed(void);
 bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_t *out_pid);
 
-/* ---- Autostart management (systemd / launchd / Win32 HKCU Run) ---- */
+/* ---- Autostart & self-install management (systemd / launchd / Win32 HKCU Run + PATH) ---- */
 bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
                          char *detail_out, size_t detail_sz);
 bool ls_autostart_disable(char *detail_out, size_t detail_sz);
 bool ls_autostart_status(bool *out_enabled, char *detail_out, size_t detail_sz);
+
+bool ls_install_self(int extra_argc, const char *const *extra_argv,
+                     char *installed_path_out, size_t path_sz,
+                     char *detail_out, size_t detail_sz);
+bool ls_uninstall_self(char *detail_out, size_t detail_sz);
 
 /* ---- Threading & synchronization ---- */
 void ls_mutex_init(ls_mutex_t *mu);

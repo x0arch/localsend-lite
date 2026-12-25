@@ -21,6 +21,7 @@ static int g_utf8_argc = 0;
 static UINT g_orig_in_cp = 0;
 static UINT g_orig_out_cp = 0;
 static bool g_console_detached = false;
+static bool g_standalone_console = false;
 
 /* ---- UTF-8 <-> UTF-16 helpers ---- */
 
@@ -124,6 +125,16 @@ void ls_platform_init(int *argc, char ***argv) {
     g_orig_out_cp = GetConsoleOutputCP();
     if (g_orig_in_cp != 0 && g_orig_in_cp != CP_UTF8) SetConsoleCP(CP_UTF8);
     if (g_orig_out_cp != 0 && g_orig_out_cp != CP_UTF8) SetConsoleOutputCP(CP_UTF8);
+
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD cmode = 0;
+    if (hOut && hOut != INVALID_HANDLE_VALUE && GetFileType(hOut) == FILE_TYPE_CHAR &&
+        GetConsoleMode(hOut, &cmode)) {
+        DWORD pids[4];
+        if (GetConsoleProcessList(pids, 4) == 1) {
+            g_standalone_console = true;
+        }
+    }
 
     int wargc = 0;
     LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
@@ -247,6 +258,10 @@ bool ls_stdin_is_tty(void) {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     return h && h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_CHAR && GetConsoleMode(h, &mode);
+}
+
+bool ls_launched_standalone_console(void) {
+    return g_standalone_console && ls_stdin_is_tty();
 }
 
 bool ls_readline(char *buf, size_t sz) {
@@ -433,22 +448,73 @@ bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_
     return true;
 }
 
+static bool win_spawn_exe_daemon(const char *exe_u8, int extra_argc, const char *const *extra_argv,
+                                 int64_t *out_pid) {
+    wchar_t *exe_w = utf8_to_wide_alloc(exe_u8);
+    if (!exe_w) return false;
+
+    SBuf cmd;
+    sbuf_init(&cmd, 512);
+    append_quoted_win_arg(&cmd, exe_u8);
+    sbuf_append_cstr(&cmd, " daemon --no-console");
+    for (int i = 0; i < extra_argc; i++) {
+        if (!extra_argv[i]) continue;
+        sbuf_append_ch(&cmd, ' ');
+        append_quoted_win_arg(&cmd, extra_argv[i]);
+    }
+    if (cmd.oom) {
+        sbuf_free(&cmd);
+        free(exe_w);
+        return false;
+    }
+
+    wchar_t *cmd_w = utf8_to_wide_alloc(cmd.data);
+    sbuf_free(&cmd);
+    if (!cmd_w) {
+        free(exe_w);
+        return false;
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+
+    SECURITY_ATTRIBUTES sa_nul = { sizeof(sa_nul), NULL, TRUE };
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa_nul, OPEN_EXISTING, 0, NULL);
+    BOOL inherit = FALSE;
+    if (hNul != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = hNul;
+        si.hStdOutput = hNul;
+        si.hStdError = hNul;
+        inherit = TRUE;
+    }
+
+    BOOL ok = CreateProcessW(exe_w, cmd_w, NULL, NULL, inherit,
+                             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                             NULL, NULL, &si, &pi);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+    free(cmd_w);
+    free(exe_w);
+    if (!ok) return false;
+    if (out_pid) *out_pid = (int64_t)pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 /* ---- Autostart via HKCU\Software\Microsoft\Windows\CurrentVersion\Run ---- */
 
 #define LS_WIN_RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define LS_WIN_RUN_VAL L"LocalSendLite"
 
-bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
-                         char *detail_out, size_t detail_sz) {
-    wchar_t exe_w[MAX_PATH];
-    DWORD elen = GetModuleFileNameW(NULL, exe_w, MAX_PATH);
-    if (elen == 0 || elen >= MAX_PATH) {
-        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "GetModuleFileNameW failed");
-        return false;
-    }
-    char exe_u8[1024];
-    if (!wide_to_utf8(exe_w, exe_u8, sizeof(exe_u8))) return false;
-
+static bool win_autostart_enable_for_exe(const char *exe_u8, int extra_argc,
+                                         const char *const *extra_argv,
+                                         char *detail_out, size_t detail_sz) {
     SBuf cmd;
     sbuf_init(&cmd, 512);
     append_quoted_win_arg(&cmd, exe_u8);
@@ -491,6 +557,19 @@ bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
     }
     sbuf_free(&cmd);
     return true;
+}
+
+bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
+                         char *detail_out, size_t detail_sz) {
+    wchar_t exe_w[MAX_PATH];
+    DWORD elen = GetModuleFileNameW(NULL, exe_w, MAX_PATH);
+    if (elen == 0 || elen >= MAX_PATH) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "GetModuleFileNameW failed");
+        return false;
+    }
+    char exe_u8[1024];
+    if (!wide_to_utf8(exe_w, exe_u8, sizeof(exe_u8))) return false;
+    return win_autostart_enable_for_exe(exe_u8, extra_argc, extra_argv, detail_out, detail_sz);
 }
 
 bool ls_autostart_disable(char *detail_out, size_t detail_sz) {
@@ -541,6 +620,279 @@ bool ls_autostart_status(bool *out_enabled, char *detail_out, size_t detail_sz) 
         }
     } else if (detail_out && detail_sz) {
         snprintf(detail_out, detail_sz, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\LocalSendLite");
+    }
+    return true;
+}
+
+/* ---- Per-user install into %LOCALAPPDATA%\Programs\localsend-lite + HKCU\Environment\Path ---- */
+
+static bool win_get_install_dir(char *dir_u8, size_t dir_sz) {
+    PWSTR local_w = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &local_w)) && local_w) {
+        char base[512];
+        bool ok = wide_to_utf8(local_w, base, sizeof(base));
+        CoTaskMemFree(local_w);
+        if (ok && base[0]) {
+            snprintf(dir_u8, dir_sz, "%s\\Programs\\localsend-lite", base);
+            return true;
+        }
+    }
+    char env_v[512];
+    if (win_getenv_utf8(L"LOCALAPPDATA", env_v, sizeof(env_v))) {
+        snprintf(dir_u8, dir_sz, "%s\\Programs\\localsend-lite", env_v);
+        return true;
+    }
+    if (win_getenv_utf8(L"USERPROFILE", env_v, sizeof(env_v))) {
+        snprintf(dir_u8, dir_sz, "%s\\AppData\\Local\\Programs\\localsend-lite", env_v);
+        return true;
+    }
+    return false;
+}
+
+static bool win_path_seg_equals(const char *seg, size_t seg_len, const char *dir_u8) {
+    while (seg_len > 0 && (*seg == ' ' || *seg == '\t' || *seg == '"')) {
+        seg++;
+        seg_len--;
+    }
+    while (seg_len > 0 && (seg[seg_len - 1] == ' ' || seg[seg_len - 1] == '\t' ||
+                           seg[seg_len - 1] == '"' || seg[seg_len - 1] == '\\' ||
+                           seg[seg_len - 1] == '/')) {
+        seg_len--;
+    }
+    size_t dlen = strlen(dir_u8);
+    while (dlen > 0 && (dir_u8[dlen - 1] == '\\' || dir_u8[dlen - 1] == '/')) dlen--;
+    if (seg_len != dlen) return false;
+    return ls_strncasecmp(seg, dir_u8, dlen) == 0;
+}
+
+static bool win_update_user_path(const char *dir_u8, bool add, bool *changed_out) {
+    if (changed_out) *changed_out = false;
+    HKEY hk = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Environment", 0, NULL, 0,
+                              KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &hk, NULL);
+    if (rc != ERROR_SUCCESS) return false;
+
+    DWORD type = REG_EXPAND_SZ;
+    DWORD cb = 0;
+    rc = RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &cb);
+    char *cur_u8 = NULL;
+    if (rc == ERROR_SUCCESS && cb > 0 && (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        wchar_t *wcur = calloc(cb / sizeof(wchar_t) + 2, sizeof(wchar_t));
+        if (wcur) {
+            if (RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)wcur, &cb) == ERROR_SUCCESS) {
+                cur_u8 = wide_to_utf8_alloc(wcur);
+            }
+            free(wcur);
+        }
+    }
+
+    SBuf rebuilt;
+    sbuf_init(&rebuilt, (cur_u8 ? strlen(cur_u8) : 0) + strlen(dir_u8) + 16);
+    bool found = false;
+    if (cur_u8 && *cur_u8) {
+        const char *p = cur_u8;
+        while (*p) {
+            const char *semi = strchr(p, ';');
+            size_t slen = semi ? (size_t)(semi - p) : strlen(p);
+            if (slen > 0) {
+                if (win_path_seg_equals(p, slen, dir_u8)) {
+                    found = true;
+                    if (add) {
+                        if (rebuilt.len > 0) sbuf_append_ch(&rebuilt, ';');
+                        sbuf_append(&rebuilt, p, slen);
+                    }
+                } else {
+                    if (rebuilt.len > 0) sbuf_append_ch(&rebuilt, ';');
+                    sbuf_append(&rebuilt, p, slen);
+                }
+            }
+            if (!semi) break;
+            p = semi + 1;
+        }
+    }
+    free(cur_u8);
+
+    bool need_write = false;
+    if (add && !found) {
+        if (rebuilt.len > 0) sbuf_append_ch(&rebuilt, ';');
+        sbuf_append_cstr(&rebuilt, dir_u8);
+        need_write = true;
+    } else if (!add && found) {
+        need_write = true;
+    }
+
+    bool ok = true;
+    if (need_write && !rebuilt.oom) {
+        wchar_t *wnew = utf8_to_wide_alloc(rebuilt.data);
+        if (wnew) {
+            DWORD wcb = (DWORD)((wcslen(wnew) + 1) * sizeof(wchar_t));
+            DWORD save_type = (type == REG_SZ || type == REG_EXPAND_SZ) ? type : REG_EXPAND_SZ;
+            ok = (RegSetValueExW(hk, L"Path", 0, save_type, (const BYTE *)wnew, wcb) == ERROR_SUCCESS);
+            free(wnew);
+            if (ok) {
+                if (changed_out) *changed_out = true;
+                DWORD_PTR dummy = 0;
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                                    (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 2000, &dummy);
+            }
+        } else {
+            ok = false;
+        }
+    }
+    sbuf_free(&rebuilt);
+    RegCloseKey(hk);
+    return ok;
+}
+
+bool ls_install_self(int extra_argc, const char *const *extra_argv,
+                     char *installed_path_out, size_t path_sz,
+                     char *detail_out, size_t detail_sz) {
+    char install_dir[768];
+    if (!win_get_install_dir(install_dir, sizeof(install_dir))) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve LOCALAPPDATA");
+        return false;
+    }
+    if (!ls_mkdir_p(install_dir, false)) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot create %s", install_dir);
+        return false;
+    }
+
+    char dst_exe[900];
+    snprintf(dst_exe, sizeof(dst_exe), "%s\\send.exe", install_dir);
+
+    wchar_t cur_w[MAX_PATH];
+    DWORD elen = GetModuleFileNameW(NULL, cur_w, MAX_PATH);
+    if (elen == 0 || elen >= MAX_PATH) return false;
+    char cur_u8[1024];
+    if (!wide_to_utf8(cur_w, cur_u8, sizeof(cur_u8))) return false;
+
+    /* Stop any existing daemon first so we can safely overwrite installed send.exe */
+    char sock_path[512];
+    ls_platform_sock_path(sock_path, sizeof(sock_path));
+    char *sresp = ls_ipc_query(sock_path, "STOP");
+    if (sresp) {
+        free(sresp);
+        for (int i = 0; i < 30; i++) {
+            ls_sleep_ms(50);
+            char *chk = ls_ipc_query(sock_path, "STATUS");
+            if (!chk) break;
+            free(chk);
+        }
+    }
+
+    if (ls_strcasecmp(cur_u8, dst_exe) != 0) {
+        wchar_t *wdst = utf8_to_wide_alloc(dst_exe);
+        if (!wdst) return false;
+        BOOL copied = FALSE;
+        for (int attempt = 0; attempt < 15; attempt++) {
+            copied = CopyFileW(cur_w, wdst, FALSE);
+            if (copied) break;
+            ls_sleep_ms(100);
+        }
+        DWORD cerr = GetLastError();
+        free(wdst);
+        if (!copied) {
+            if (detail_out && detail_sz) {
+                snprintf(detail_out, detail_sz, "CopyFileW to %s failed (err %lu)", dst_exe, (unsigned long)cerr);
+            }
+            return false;
+        }
+    }
+
+    bool path_changed = false;
+    bool path_ok = win_update_user_path(install_dir, true, &path_changed);
+
+    char auto_det[512] = "";
+    bool auto_ok = win_autostart_enable_for_exe(dst_exe, extra_argc, extra_argv, auto_det, sizeof(auto_det));
+
+    int64_t bg_pid = 0;
+    bool bg_ready = false;
+    if (win_spawn_exe_daemon(dst_exe, extra_argc, extra_argv, &bg_pid)) {
+        for (int w = 0; w < 100; w++) {
+            char *probe = ls_ipc_query(sock_path, "STATUS");
+            if (probe) {
+                free(probe);
+                bg_ready = true;
+                break;
+            }
+            ls_sleep_ms(50);
+        }
+    }
+
+    if (installed_path_out && path_sz) snprintf(installed_path_out, path_sz, "%s", dst_exe);
+    if (detail_out && detail_sz) {
+        snprintf(detail_out, detail_sz,
+                 "PATH: %s · autostart: %s · daemon: %s (PID %lld)",
+                 path_ok ? (path_changed ? "added" : "ok") : "failed",
+                 auto_ok ? "enabled" : "failed",
+                 bg_ready ? "running" : "check port",
+                 (long long)bg_pid);
+    }
+    return path_ok && auto_ok;
+}
+
+bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
+    char sock_path[512];
+    ls_platform_sock_path(sock_path, sizeof(sock_path));
+    char *sresp = ls_ipc_query(sock_path, "STOP");
+    if (sresp) {
+        free(sresp);
+        ls_sleep_ms(200);
+    }
+
+    char auto_det[256] = "";
+    ls_autostart_disable(auto_det, sizeof(auto_det));
+
+    char install_dir[768] = "";
+    if (!win_get_install_dir(install_dir, sizeof(install_dir))) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "autostart removed");
+        return true;
+    }
+
+    bool path_changed = false;
+    win_update_user_path(install_dir, false, &path_changed);
+
+    char dst_exe[900];
+    snprintf(dst_exe, sizeof(dst_exe), "%s\\send.exe", install_dir);
+
+    wchar_t cur_w[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, cur_w, MAX_PATH);
+    char cur_u8[1024] = "";
+    wide_to_utf8(cur_w, cur_u8, sizeof(cur_u8));
+
+    if (ls_strcasecmp(cur_u8, dst_exe) == 0) {
+        /* Running from the installed binary: schedule deferred self-delete after process exit */
+        SBuf cmd;
+        sbuf_init(&cmd, 512);
+        sbuf_append_cstr(&cmd, "cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q ");
+        append_quoted_win_arg(&cmd, dst_exe);
+        sbuf_append_cstr(&cmd, " & rmdir ");
+        append_quoted_win_arg(&cmd, install_dir);
+        wchar_t *wcmd = !cmd.oom ? utf8_to_wide_alloc(cmd.data) : NULL;
+        sbuf_free(&cmd);
+        if (wcmd) {
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof(si));
+            si.cb = sizeof(si);
+            memset(&pi, 0, sizeof(pi));
+            if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            free(wcmd);
+        }
+    } else {
+        ls_unlink_file(dst_exe);
+        wchar_t *wdir = utf8_to_wide_alloc(install_dir);
+        if (wdir) {
+            RemoveDirectoryW(wdir);
+            free(wdir);
+        }
+    }
+
+    if (detail_out && detail_sz) {
+        snprintf(detail_out, detail_sz, "%s removed from PATH, Run, and disk", dst_exe);
     }
     return true;
 }
@@ -1853,6 +2205,10 @@ LsPoller *ls_poller_create(ls_sock_t tcp_sock, ls_sock_t udp_sock,
 
 void ls_poller_destroy(LsPoller *p) {
     if (!p) return;
+    if (p->net_armed) {
+        CancelIPChangeNotify(&p->net_ov);
+        p->net_armed = false;
+    }
     if (p->net_ov.hEvent) CloseHandle(p->net_ov.hEvent);
     if (p->tcp_ev) WSACloseEvent(p->tcp_ev);
     if (p->udp_ev) WSACloseEvent(p->udp_ev);

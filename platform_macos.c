@@ -106,6 +106,10 @@ bool ls_stdin_is_tty(void) {
     return isatty(STDIN_FILENO) != 0;
 }
 
+bool ls_launched_standalone_console(void) {
+    return false;
+}
+
 bool ls_localtime(time_t t, struct tm *out_tm) {
     return localtime_r(&t, out_tm) != NULL;
 }
@@ -269,12 +273,11 @@ static void xml_append_escaped(SBuf *sb, const char *s) {
     }
 }
 
-bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
-                         char *detail_out, size_t detail_sz) {
+static bool macos_autostart_enable_for_exe(const char *exe, int extra_argc,
+                                           const char *const *extra_argv,
+                                           char *detail_out, size_t detail_sz) {
     char plist_path[PATH_MAX];
-    char exe[PATH_MAX];
-    if (!get_launchd_plist_path(plist_path, sizeof(plist_path)) ||
-        !get_self_exe_path(exe, sizeof(exe))) {
+    if (!get_launchd_plist_path(plist_path, sizeof(plist_path)) || !exe || !*exe) {
         if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve HOME or executable path");
         return false;
     }
@@ -353,6 +356,16 @@ bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
     return rc == 0 || access(plist_path, F_OK) == 0;
 }
 
+bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
+                         char *detail_out, size_t detail_sz) {
+    char exe[PATH_MAX];
+    if (!get_self_exe_path(exe, sizeof(exe))) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve executable path");
+        return false;
+    }
+    return macos_autostart_enable_for_exe(exe, extra_argc, extra_argv, detail_out, detail_sz);
+}
+
 bool ls_autostart_disable(char *detail_out, size_t detail_sz) {
     char plist_path[PATH_MAX];
     if (!get_launchd_plist_path(plist_path, sizeof(plist_path))) return false;
@@ -379,6 +392,95 @@ bool ls_autostart_status(bool *out_enabled, char *detail_out, size_t detail_sz) 
     if (out_enabled) *out_enabled = en;
     if (detail_out && detail_sz) {
         snprintf(detail_out, detail_sz, "launchd (%s)", plist_path);
+    }
+    return true;
+}
+
+static bool copy_exec_atomic_macos(const char *src_path, const char *dst_path) {
+    char *data = NULL;
+    size_t len = 0;
+    if (!ls_read_file_small(src_path, &data, &len, 32 * 1024 * 1024)) return false;
+    char tmp[PATH_MAX + 64];
+    char rnd[17];
+    ls_random_hex(rnd, 8);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%s", dst_path, (long)getpid(), rnd);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+    if (fd < 0) {
+        free(data);
+        return false;
+    }
+    bool ok = ls_file_write_all(fd, data, len) && (fchmod(fd, 0755) == 0) && (fsync(fd) == 0);
+    if (close(fd) != 0) ok = false;
+    free(data);
+    if (!ok || rename(tmp, dst_path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+bool ls_install_self(int extra_argc, const char *const *extra_argv,
+                     char *installed_path_out, size_t path_sz,
+                     char *detail_out, size_t detail_sz) {
+    char exe[PATH_MAX];
+    if (!get_self_exe_path(exe, sizeof(exe))) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve executable path");
+        return false;
+    }
+    char bin_dir[PATH_MAX - 16] = "";
+    if (access("/opt/homebrew/bin", W_OK) == 0) {
+        snprintf(bin_dir, sizeof(bin_dir), "/opt/homebrew/bin");
+    } else if (access("/usr/local/bin", W_OK) == 0) {
+        snprintf(bin_dir, sizeof(bin_dir), "/usr/local/bin");
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !*home) return false;
+        snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", home);
+        if (!ls_mkdir_p(bin_dir, false)) return false;
+    }
+
+    char dst[PATH_MAX];
+    snprintf(dst, sizeof(dst), "%s/send", bin_dir);
+    if (strcmp(exe, dst) != 0 && !copy_exec_atomic_macos(exe, dst)) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "failed to copy to %s", dst);
+        return false;
+    }
+
+    char auto_det[512] = "";
+    macos_autostart_enable_for_exe(dst, extra_argc, extra_argv, auto_det, sizeof(auto_det));
+
+    const char *path_env = getenv("PATH");
+    bool in_path = (path_env && strstr(path_env, bin_dir) != NULL);
+    if (installed_path_out && path_sz) snprintf(installed_path_out, path_sz, "%s", dst);
+    if (detail_out && detail_sz) {
+        snprintf(detail_out, detail_sz, "%s · %s",
+                 in_path ? "PATH ok" : "add ~/.local/bin to ~/.zprofile PATH", auto_det);
+    }
+    return true;
+}
+
+bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
+    char sock_path[512];
+    ls_platform_sock_path(sock_path, sizeof(sock_path));
+    char *sresp = ls_ipc_query(sock_path, "STOP");
+    free(sresp);
+
+    char dis_det[256] = "";
+    ls_autostart_disable(dis_det, sizeof(dis_det));
+
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char dst[PATH_MAX];
+        snprintf(dst, sizeof(dst), "%s/.local/bin/send", home);
+        unlink(dst);
+    }
+    char self[PATH_MAX];
+    if (get_self_exe_path(self, sizeof(self)) &&
+        (strcmp(self, "/opt/homebrew/bin/send") == 0 || strcmp(self, "/usr/local/bin/send") == 0)) {
+        unlink(self);
+    }
+    if (detail_out && detail_sz) {
+        snprintf(detail_out, detail_sz, "send binary and launchd LaunchAgent removed");
     }
     return true;
 }

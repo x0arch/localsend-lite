@@ -99,6 +99,10 @@ bool ls_stdin_is_tty(void) {
     return isatty(STDIN_FILENO) != 0;
 }
 
+bool ls_launched_standalone_console(void) {
+    return false;
+}
+
 bool ls_localtime(time_t t, struct tm *out_tm) {
     return localtime_r(&t, out_tm) != NULL;
 }
@@ -292,19 +296,19 @@ static void systemd_append_quoted(SBuf *sb, const char *arg) {
     sbuf_append_ch(sb, '"');
 }
 
-bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
-                         char *detail_out, size_t detail_sz) {
+static bool linux_autostart_enable_for_exe(const char *exe, int extra_argc,
+                                           const char *const *extra_argv,
+                                           bool force_rewrite,
+                                           char *detail_out, size_t detail_sz) {
     char unit_path[PATH_MAX];
-    char exe[PATH_MAX];
-    if (!get_systemd_unit_path(unit_path, sizeof(unit_path)) ||
-        !get_self_exe_path(exe, sizeof(exe))) {
-        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve HOME or /proc/self/exe");
+    if (!get_systemd_unit_path(unit_path, sizeof(unit_path)) || !exe || !*exe) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve HOME or executable path");
         return false;
     }
 
-    /* Preserve user's existing custom unit if already present unless extra_argv explicitly given */
+    /* Preserve user's existing custom unit if already present unless extra_argv or force_rewrite given */
     bool exists = (access(unit_path, F_OK) == 0);
-    if (!exists || extra_argc > 0) {
+    if (!exists || extra_argc > 0 || force_rewrite) {
         char unit_dir[PATH_MAX];
         snprintf(unit_dir, sizeof(unit_dir), "%s", unit_path);
         char *sl = strrchr(unit_dir, '/');
@@ -349,6 +353,10 @@ bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
     (void)run_cmd_quiet(reload_argv);
     char *const en_argv[] = { "systemctl", "--user", "enable", "--now", "localsend-lite.service", NULL };
     int rc = run_cmd_quiet(en_argv);
+    if (rc == 0 && force_rewrite) {
+        char *const rest_argv[] = { "systemctl", "--user", "restart", "localsend-lite.service", NULL };
+        (void)run_cmd_quiet(rest_argv);
+    }
     if (detail_out && detail_sz) {
         if (rc == 0) {
             snprintf(detail_out, detail_sz, "systemd --user (%s)", unit_path);
@@ -357,6 +365,16 @@ bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
         }
     }
     return rc == 0 || access(unit_path, F_OK) == 0;
+}
+
+bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
+                         char *detail_out, size_t detail_sz) {
+    char exe[PATH_MAX];
+    if (!get_self_exe_path(exe, sizeof(exe))) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve /proc/self/exe");
+        return false;
+    }
+    return linux_autostart_enable_for_exe(exe, extra_argc, extra_argv, false, detail_out, detail_sz);
 }
 
 bool ls_autostart_disable(char *detail_out, size_t detail_sz) {
@@ -387,6 +405,84 @@ bool ls_autostart_status(bool *out_enabled, char *detail_out, size_t detail_sz) 
                  (unit_path[0] && access(unit_path, F_OK) == 0)
                      ? unit_path
                      : "/usr/lib/systemd/user/localsend-lite.service");
+    }
+    return true;
+}
+
+static bool copy_exec_atomic_posix(const char *src_path, const char *dst_path) {
+    char *data = NULL;
+    size_t len = 0;
+    if (!ls_read_file_small(src_path, &data, &len, 32 * 1024 * 1024)) return false;
+    char tmp[PATH_MAX + 64];
+    char rnd[17];
+    ls_random_hex(rnd, 8);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%s", dst_path, (long)getpid(), rnd);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+    if (fd < 0) {
+        free(data);
+        return false;
+    }
+    bool ok = ls_file_write_all(fd, data, len) && (fchmod(fd, 0755) == 0) && (fsync(fd) == 0);
+    if (close(fd) != 0) ok = false;
+    free(data);
+    if (!ok || rename(tmp, dst_path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+bool ls_install_self(int extra_argc, const char *const *extra_argv,
+                     char *installed_path_out, size_t path_sz,
+                     char *detail_out, size_t detail_sz) {
+    const char *home = getenv("HOME");
+    char exe[PATH_MAX];
+    if (!home || !*home || !get_self_exe_path(exe, sizeof(exe))) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "cannot resolve HOME or executable");
+        return false;
+    }
+    char bin_dir[PATH_MAX - 16], dst[PATH_MAX];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", home);
+    if (!ls_mkdir_p(bin_dir, false)) return false;
+    snprintf(dst, sizeof(dst), "%s/send", bin_dir);
+
+    if (strcmp(exe, dst) != 0 && !copy_exec_atomic_posix(exe, dst)) {
+        if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "failed to copy to %s", dst);
+        return false;
+    }
+
+    char auto_det[512] = "";
+    linux_autostart_enable_for_exe(dst, extra_argc, extra_argv, true, auto_det, sizeof(auto_det));
+
+    const char *path_env = getenv("PATH");
+    bool in_path = (path_env && strstr(path_env, bin_dir) != NULL);
+    if (installed_path_out && path_sz) snprintf(installed_path_out, path_sz, "%s", dst);
+    if (detail_out && detail_sz) {
+        snprintf(detail_out, detail_sz, "%s · %s",
+                 in_path ? "PATH ok" : "add ~/.local/bin to PATH", auto_det);
+    }
+    return true;
+}
+
+bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
+    char sock_path[512];
+    ls_platform_sock_path(sock_path, sizeof(sock_path));
+    char *sresp = ls_ipc_query(sock_path, "STOP");
+    free(sresp);
+
+    char dis_det[256] = "";
+    ls_autostart_disable(dis_det, sizeof(dis_det));
+
+    char unit_path[PATH_MAX];
+    if (get_systemd_unit_path(unit_path, sizeof(unit_path))) unlink(unit_path);
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char dst[PATH_MAX];
+        snprintf(dst, sizeof(dst), "%s/.local/bin/send", home);
+        unlink(dst);
+    }
+    if (detail_out && detail_sz) {
+        snprintf(detail_out, detail_sz, "~/.local/bin/send and systemd user unit removed");
     }
     return true;
 }

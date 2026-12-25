@@ -1416,11 +1416,25 @@ int ls_daemon_run(const DaemonOpts *opts) {
     }
     ls_trim_heap();
 
+    if (!st.opts.no_console && !st.opts.no_desktop) {
+        ls_printf(LS_TR("Приёмник localsend-lite запущен (порт %u, имя \"%s\", папка %s)\n"
+                        "Это консольный режим (Ctrl+C остановит его). Для фона: `send start` или `send autostart on`.\n",
+                        "localsend-lite daemon listening on port %u (alias: \"%s\", dir: %s)\n"
+                        "Foreground mode (Ctrl+C stops it). For background: `send start` or `send autostart on`.\n"),
+                  (unsigned)st.opts.port, st.opts.alias, st.opts.dest_dir);
+    }
+
     while (!g_stop) {
         int poll_ms = (!st.opts.loopback_only && st.mcast_joined_count == 0) ? 2000 : 15000;
         LsPollEvents ev;
         int pr = ls_poller_wait(poller, poll_ms, &ev);
-        if (pr < 0) break;
+        if (pr < 0) {
+            if (!st.opts.no_console) {
+                ls_eprintf("%s\n", LS_TR("localsend-lite: ошибка цикла ожидания событий",
+                                         "localsend-lite: event poller failed"));
+            }
+            break;
+        }
         if (pr == 0) {
             if (g_stop) break;
             ls_mutex_lock(&st.mu);
