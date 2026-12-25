@@ -58,7 +58,7 @@ send$(EXE): main.c $(SRCS_CORE) $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_OS) main.c $(SRCS_CORE) $(LDFLAGS) $(LDFLAGS_OS) $(LDLIBS_OS) -o $@
 
 test-localsend$(EXE): test-localsend.c $(SRCS_CORE) $(HDRS)
-	$(CC) $(CPPFLAGS) -O2 -g -UNDEBUG $(CFLAGS_COMMON) $(filter-out -flto%,$(CFLAGS_OS)) test-localsend.c $(SRCS_CORE) $(LDFLAGS) $(LDLIBS_OS) -o $@
+	$(CC) $(CPPFLAGS) $(filter-out -flto%,$(CFLAGS)) -O2 -g -UNDEBUG $(CFLAGS_COMMON) $(filter-out -flto%,$(CFLAGS_OS)) test-localsend.c $(SRCS_CORE) $(LDFLAGS) $(LDLIBS_OS) -o $@
 
 test: test-localsend$(EXE)
 	./test-localsend$(EXE)
