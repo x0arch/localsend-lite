@@ -139,7 +139,7 @@ send history clear        # wipe transfer history
 
 The cross-client test against Official CLI 1.19.1 used two isolated Linux network namespaces connected by a virtual Ethernet pair. Each sender targeted the other endpoint by IP. Both received files matched the original 64 KiB binary file byte for byte.
 
-Cross-platform CI ([`ci.yml`](.github/workflows/ci.yml)) builds and runs the C integration suite natively on Linux (`ubuntu-24.04`), macOS (`macos-14` arm64 and `macos-15-intel`), and Windows (`windows-latest` MinGW UCRT64 + MSVC CMake). Real-device Android/iOS, live macOS `launchd`/`osascript`, and native Windows Explorer tray clicks are outside automated headless tests.
+Cross-platform CI ([`ci.yml`](.github/workflows/ci.yml)) builds and runs the C integration suite natively on Linux (`ubuntu-24.04`), macOS (`macos-15` arm64 and `macos-15-intel`), and Windows (`windows-latest` MinGW UCRT64 + MSVC CMake). Real-device Android/iOS, live macOS `launchd`/`osascript`, and native Windows Explorer tray clicks are outside automated headless tests.
 
 <details>
 <summary>Binary size and idle memory usage</summary>
