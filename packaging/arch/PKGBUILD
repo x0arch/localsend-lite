@@ -1,5 +1,5 @@
 pkgname=localsend-lite
-pkgver=0.1.2
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Unofficial terminal client for the LocalSend protocol'
 arch=(x86_64)
