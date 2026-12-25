@@ -821,6 +821,129 @@ static void test_crypto_mtls_and_daemon_roundtrip(void) {
 
     ls_sock_close(slow_conn);
     ls_sock_close(slow_sock);
+
+    /* 12d. PAIR mode resilience:
+     *   - already-trusted peer calling /info or /register must NOT close PAIR window
+     *   - untrusted peer sending UDP multicast with announce:false triggers outbound /register,
+     *     gets paired into trusted.conf, preserves custom port in PEERS, and closes PAIR window
+     */
+    char pair_ack_buf[64] = "";
+    char *p_ack = ls_ipc_query(sock_path, "PAIR");
+    assert(p_ack != NULL && strncmp(p_ack, "OK", 2) == 0);
+    free(p_ack);
+
+    HttpClientResp t_info;
+    assert(http_client_json(&cli_crypto, NULL, true, "127.0.0.1", port, "GET",
+                            "/api/localsend/v2/info", NULL, 1000, &t_info));
+    assert(t_info.status_code == 200);
+    http_client_resp_free(&t_info);
+
+    HttpClientResp t_reg;
+    assert(http_client_json(&cli_crypto, NULL, true, "127.0.0.1", port, "POST",
+                            "/api/localsend/v2/register",
+                            "{\"alias\":\"AlreadyTrusted\",\"version\":\"2.1\",\"deviceModel\":\"Phone\"}",
+                            1000, &t_reg));
+    assert(t_reg.status_code == 200);
+    http_client_resp_free(&t_reg);
+
+    s_raw = ls_ipc_query(sock_path, "STATUS");
+    assert(s_raw != NULL && strstr(s_raw, "\"pairing\":true") != NULL);
+    free(s_raw);
+
+    char new_cfg[560];
+    snprintf(new_cfg, sizeof(new_cfg), "%s" LS_SEP "new_pair_cfg", tmp_dir);
+    set_env_var("LOCALSEND_LITE_CONFIG", new_cfg);
+    LsCrypto new_crypto;
+    assert(ls_crypto_init(&new_crypto, true, true));
+    set_env_var("LOCALSEND_LITE_CONFIG", cfg_dir);
+    assert(!ls_is_trusted_fp(&cli_crypto, new_crypto.fingerprint));
+
+    ls_sock_t new_sock = ls_tcp_listen(0, true);
+    assert(ls_sock_valid(new_sock));
+    struct sockaddr_in naddr;
+    socklen_t nlen = sizeof(naddr);
+    assert(getsockname(new_sock, (struct sockaddr *)&naddr, &nlen) == 0);
+    uint16_t new_port = ntohs(naddr.sin_port);
+
+    char mcast_new[512];
+    snprintf(mcast_new, sizeof(mcast_new),
+             "{\"alias\":\"NewWinPhone\",\"version\":\"2.1\",\"deviceModel\":\"Android\","
+             "\"deviceType\":\"mobile\",\"fingerprint\":\"%s\",\"port\":%u,"
+             "\"protocol\":\"https\",\"announce\":false}",
+             new_crypto.fingerprint, (unsigned)new_port);
+    assert(sendto(udp_tx, mcast_new, (int)strlen(mcast_new), 0,
+                  (struct sockaddr *)&udp_dst, sizeof(udp_dst)) > 0);
+
+    assert(ls_sock_wait_readable(new_sock, 2000));
+    ls_sock_t n_acc = ls_platform_tcp_accept(new_sock, NULL);
+    assert(ls_sock_valid(n_acc));
+    SSL *nssl = SSL_new(new_crypto.server_ctx);
+    assert(nssl != NULL);
+    SSL_set_fd(nssl, (int)n_acc);
+    assert(SSL_accept(nssl) == 1);
+    Conn nc = { .sock = n_acc, .ssl = nssl };
+    HttpReq nreq;
+    assert(http_read_request(&nc, &nreq));
+    char *nbody = NULL;
+    size_t nbody_len = 0;
+    assert(http_read_body_mem(&nc, &nreq, &nbody, &nbody_len, 4096));
+    free(nbody);
+    char nresp[512];
+    snprintf(nresp, sizeof(nresp),
+             "{\"alias\":\"NewWinPhone\",\"version\":\"2.1\",\"deviceModel\":\"Android\","
+             "\"deviceType\":\"mobile\",\"fingerprint\":\"%s\",\"download\":false}",
+             new_crypto.fingerprint);
+    assert(http_send_response_ex(&nc, 200, "OK", "application/json", nresp, strlen(nresp), false));
+    SSL_shutdown(nssl);
+    SSL_free(nssl);
+    ls_sock_close(n_acc);
+    ls_sock_close(new_sock);
+
+    bool paired_ok = false;
+    for (int w = 0; w < 40; w++) {
+        if (ls_is_trusted_fp(&cli_crypto, new_crypto.fingerprint)) {
+            paired_ok = true;
+            break;
+        }
+        ls_sleep_ms(50);
+    }
+    assert(paired_ok);
+
+    s_raw = ls_ipc_query(sock_path, "STATUS");
+    assert(s_raw != NULL && strstr(s_raw, "\"pairing\":false") != NULL);
+    free(s_raw);
+
+    char *peers_raw = ls_ipc_query(sock_path, "PEERS");
+    snprintf(pair_ack_buf, sizeof(pair_ack_buf), "\"port\":%u", (unsigned)new_port);
+    assert(peers_raw != NULL && strstr(peers_raw, "NewWinPhone") != NULL &&
+           strstr(peers_raw, pair_ack_buf) != NULL);
+    free(peers_raw);
+
+    /* 12e. Outgoing CLI send while daemon is in PAIR mode pairs receiver and sends file */
+    p_ack = ls_ipc_query(sock_path, "PAIR");
+    assert(p_ack != NULL && strncmp(p_ack, "OK", 2) == 0);
+    free(p_ack);
+
+    char out_pair_cfg[560];
+    snprintf(out_pair_cfg, sizeof(out_pair_cfg), "%s" LS_SEP "out_pair_cfg", tmp_dir);
+    set_env_var("LOCALSEND_LITE_CONFIG", out_pair_cfg);
+    LsCrypto out_cli_crypto;
+    assert(ls_crypto_init(&out_cli_crypto, false, true));
+    char target_pair[64];
+    snprintf(target_pair, sizeof(target_pair), "127.0.0.1:%u", (unsigned)port);
+    char pair_file[600];
+    snprintf(pair_file, sizeof(pair_file), "%s" LS_SEP "pair_out.txt", tmp_dir);
+    assert(ls_write_atomic_file(pair_file, "pair-send", 9, false));
+    char *send_pair_argv[] = { "send", pair_file, "--to", target_pair, "--wait", "2", "--sock", sock_path, NULL };
+    assert(ls_client_main(8, send_pair_argv) == 0);
+    assert(ls_is_trusted_fp(&out_cli_crypto, cli_crypto.fingerprint));
+    s_raw = ls_ipc_query(sock_path, "STATUS");
+    assert(s_raw != NULL && strstr(s_raw, "\"pairing\":false") != NULL);
+    free(s_raw);
+    ls_crypto_free(&out_cli_crypto);
+    ls_crypto_free(&new_crypto);
+    set_env_var("LOCALSEND_LITE_CONFIG", cfg_dir);
+
     ls_sock_close(udp_tx);
 
     /* 13. Full CLI end-to-end send (file + text) from distinct trusted identity into running daemon + verify history */
@@ -915,11 +1038,34 @@ static void test_default_alias_and_autostart(void) {
 #endif
 }
 
+static void test_launch_dir_unlock(void) {
+    char tmp_dir[512];
+    assert(make_temp_test_dir("cwdlock", tmp_dir, sizeof(tmp_dir)));
+    char saved_cwd[512] = "";
+#ifdef _WIN32
+    wchar_t wsave[512], wtmp[512];
+    assert(GetCurrentDirectoryW(512, wsave) > 0);
+    WideCharToMultiByte(CP_UTF8, 0, wsave, -1, saved_cwd, sizeof(saved_cwd), NULL, NULL);
+    MultiByteToWideChar(CP_UTF8, 0, tmp_dir, -1, wtmp, 512);
+    assert(SetCurrentDirectoryW(wtmp));
+    ls_chdir_safe_dir();
+    assert(RemoveDirectoryW(wtmp));
+    SetCurrentDirectoryW(wsave);
+#else
+    assert(getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+    assert(chdir(tmp_dir) == 0);
+    ls_chdir_safe_dir();
+    assert(rmdir(tmp_dir) == 0);
+    assert(chdir(saved_cwd) == 0);
+#endif
+}
+
 int main(int argc, char **argv) {
     ls_platform_init(&argc, &argv);
     test_json();
     test_sanitize_and_markup();
     test_default_alias_and_autostart();
+    test_launch_dir_unlock();
     test_lan_ifaces_excludes_virtual();
     test_mcast_sync_real_lan();
     test_usage_and_history();

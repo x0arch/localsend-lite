@@ -651,5 +651,8 @@ int64_t jint(const JVal *v, int64_t fallback) {
 }
 
 bool jbool(const JVal *v, bool fallback) {
-    return (v && v->type == J_BOOL) ? v->u.b : fallback;
+    if (!v) return fallback;
+    if (v->type == J_BOOL) return v->u.b;
+    if (v->type == J_INT) return v->u.i != 0;
+    return fallback;
 }

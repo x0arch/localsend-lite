@@ -260,8 +260,162 @@ bool ls_stdin_is_tty(void) {
     return h && h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_CHAR && GetConsoleMode(h, &mode);
 }
 
+bool ls_stdout_is_tty(void) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    return h && h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_CHAR && GetConsoleMode(h, &mode);
+}
+
 bool ls_launched_standalone_console(void) {
     return g_standalone_console && ls_stdin_is_tty();
+}
+
+static bool win_get_safe_cwd_w(wchar_t *out_w, size_t cap) {
+    if (!out_w || cap < 4) return false;
+    wchar_t prof[512];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, 512);
+    if (n > 0 && n < 512) {
+        DWORD attr = GetFileAttributesW(prof);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            wcsncpy(out_w, prof, cap - 1);
+            out_w[cap - 1] = L'\0';
+            return true;
+        }
+    }
+    n = GetWindowsDirectoryW(out_w, (UINT)cap);
+    if (n > 0 && n < cap) return true;
+    wcsncpy(out_w, L"C:\\", cap - 1);
+    out_w[cap - 1] = L'\0';
+    return true;
+}
+
+void ls_chdir_safe_dir(void) {
+    wchar_t safe_w[512];
+    if (win_get_safe_cwd_w(safe_w, 512)) {
+        SetCurrentDirectoryW(safe_w);
+    }
+}
+
+bool ls_abspath(const char *path, char *out, size_t out_sz) {
+    if (!path || !*path || !out || out_sz == 0) return false;
+    if (strncmp(path, "\\\\.\\pipe\\", 9) == 0) {
+        if (out != path) snprintf(out, out_sz, "%s", path);
+        return true;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (!wpath) {
+        if (out != path) snprintf(out, out_sz, "%s", path);
+        return false;
+    }
+    wchar_t wfull[1024];
+    DWORD n = GetFullPathNameW(wpath, 1024, wfull, NULL);
+    free(wpath);
+    if (n == 0 || n >= 1024) {
+        if (out != path) snprintf(out, out_sz, "%s", path);
+        return false;
+    }
+    return wide_to_utf8(wfull, out, out_sz);
+}
+
+bool ls_wait_pid_exit(int64_t pid, int timeout_ms) {
+    if (pid <= 0) return true;
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!h) {
+        DWORD err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER) return true;
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+        if (!h) return true;
+        int64_t deadline = ls_mono_ms() + (timeout_ms > 0 ? timeout_ms : 1000);
+        while (true) {
+            DWORD code = 0;
+            if (!GetExitCodeProcess(h, &code) || code != STILL_ACTIVE) {
+                CloseHandle(h);
+                return true;
+            }
+            if (ls_mono_ms() >= deadline) {
+                CloseHandle(h);
+                return false;
+            }
+            ls_sleep_ms(50);
+        }
+    }
+    DWORD rc = WaitForSingleObject(h, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    CloseHandle(h);
+    return rc == WAIT_OBJECT_0;
+}
+
+static bool win_is_interactive_desktop(void);
+static bool win_get_install_dir(char *dir_u8, size_t dir_sz);
+static bool win_is_dir_in_user_path(const char *dir_u8);
+static void append_quoted_win_arg(SBuf *sb, const char *arg);
+
+static bool win_resolve_daemon_exe(char *exe_u8, size_t exe_sz, wchar_t *exe_w, size_t exe_wcap) {
+    char force[16];
+    if (!win_getenv_utf8(L"LS_FORCE_SELF_EXE", force, sizeof(force))) {
+        char install_dir[768];
+        if (win_get_install_dir(install_dir, sizeof(install_dir)) &&
+            win_is_dir_in_user_path(install_dir)) {
+            char cand[900];
+            snprintf(cand, sizeof(cand), "%s\\send.exe", install_dir);
+            if (ls_file_readable(cand)) {
+                wchar_t *wcand = utf8_to_wide_alloc(cand);
+                if (wcand) {
+                    size_t wlen = wcslen(wcand);
+                    if (wlen < exe_wcap) {
+                        wcscpy(exe_w, wcand);
+                        free(wcand);
+                        snprintf(exe_u8, exe_sz, "%s", cand);
+                        return true;
+                    }
+                    free(wcand);
+                }
+            }
+        }
+    }
+    DWORD elen = GetModuleFileNameW(NULL, exe_w, (DWORD)exe_wcap);
+    if (elen == 0 || elen >= exe_wcap) return false;
+    return wide_to_utf8(exe_w, exe_u8, exe_sz);
+}
+
+bool ls_handoff_to_installed_launcher(const char *installed_exe) {
+    if (!installed_exe || !*installed_exe || !win_is_interactive_desktop()) return false;
+    wchar_t cur_w[MAX_PATH];
+    DWORD elen = GetModuleFileNameW(NULL, cur_w, MAX_PATH);
+    if (elen == 0 || elen >= MAX_PATH) return false;
+    char cur_u8[1024];
+    if (!wide_to_utf8(cur_w, cur_u8, sizeof(cur_u8))) return false;
+    if (ls_strcasecmp(cur_u8, installed_exe) == 0) return false;
+
+    wchar_t *wexe = utf8_to_wide_alloc(installed_exe);
+    if (!wexe) return false;
+    SBuf cmd;
+    sbuf_init(&cmd, 512);
+    append_quoted_win_arg(&cmd, installed_exe);
+    sbuf_append_cstr(&cmd, " --launcher-installed");
+    wchar_t *wcmd = !cmd.oom ? utf8_to_wide_alloc(cmd.data) : NULL;
+    sbuf_free(&cmd);
+    if (!wcmd) {
+        free(wexe);
+        return false;
+    }
+
+    wchar_t safe_cwd[512];
+    const wchar_t *cwd_ptr = win_get_safe_cwd_w(safe_cwd, 512) ? safe_cwd : NULL;
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(wexe, wcmd, NULL, NULL, FALSE,
+                             CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+                             NULL, cwd_ptr, &si, &pi);
+    free(wcmd);
+    free(wexe);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }
 
 bool ls_readline(char *buf, size_t sz) {
@@ -392,10 +546,8 @@ static void append_quoted_win_arg(SBuf *sb, const char *arg) {
 
 bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_t *out_pid) {
     wchar_t exe_w[MAX_PATH];
-    DWORD elen = GetModuleFileNameW(NULL, exe_w, MAX_PATH);
-    if (elen == 0 || elen >= MAX_PATH) return false;
     char exe_u8[1024];
-    if (!wide_to_utf8(exe_w, exe_u8, sizeof(exe_u8))) return false;
+    if (!win_resolve_daemon_exe(exe_u8, sizeof(exe_u8), exe_w, MAX_PATH)) return false;
 
     SBuf cmd;
     sbuf_init(&cmd, 512);
@@ -436,9 +588,12 @@ bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_
         inherit = TRUE;
     }
 
+    wchar_t safe_cwd[512];
+    const wchar_t *cwd_ptr = win_get_safe_cwd_w(safe_cwd, 512) ? safe_cwd : NULL;
+
     BOOL ok = CreateProcessW(exe_w, cmd_w, NULL, NULL, inherit,
                              CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-                             NULL, NULL, &si, &pi);
+                             NULL, cwd_ptr, &si, &pi);
     if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
     free(cmd_w);
     if (!ok) return false;
@@ -494,9 +649,12 @@ static bool win_spawn_exe_daemon(const char *exe_u8, int extra_argc, const char 
         inherit = TRUE;
     }
 
+    wchar_t safe_cwd[512];
+    const wchar_t *cwd_ptr = win_get_safe_cwd_w(safe_cwd, 512) ? safe_cwd : NULL;
+
     BOOL ok = CreateProcessW(exe_w, cmd_w, NULL, NULL, inherit,
                              CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-                             NULL, NULL, &si, &pi);
+                             NULL, cwd_ptr, &si, &pi);
     if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
     free(cmd_w);
     free(exe_w);
@@ -562,13 +720,11 @@ static bool win_autostart_enable_for_exe(const char *exe_u8, int extra_argc,
 bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
                          char *detail_out, size_t detail_sz) {
     wchar_t exe_w[MAX_PATH];
-    DWORD elen = GetModuleFileNameW(NULL, exe_w, MAX_PATH);
-    if (elen == 0 || elen >= MAX_PATH) {
+    char exe_u8[1024];
+    if (!win_resolve_daemon_exe(exe_u8, sizeof(exe_u8), exe_w, MAX_PATH)) {
         if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "GetModuleFileNameW failed");
         return false;
     }
-    char exe_u8[1024];
-    if (!wide_to_utf8(exe_w, exe_u8, sizeof(exe_u8))) return false;
     return win_autostart_enable_for_exe(exe_u8, extra_argc, extra_argv, detail_out, detail_sz);
 }
 
@@ -663,6 +819,42 @@ static bool win_path_seg_equals(const char *seg, size_t seg_len, const char *dir
     while (dlen > 0 && (dir_u8[dlen - 1] == '\\' || dir_u8[dlen - 1] == '/')) dlen--;
     if (seg_len != dlen) return false;
     return ls_strncasecmp(seg, dir_u8, dlen) == 0;
+}
+
+static bool win_is_dir_in_user_path(const char *dir_u8) {
+    if (!dir_u8 || !*dir_u8) return false;
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_QUERY_VALUE, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, cb = 0;
+    bool found = false;
+    if (RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &cb) == ERROR_SUCCESS &&
+        cb > 0 && (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        wchar_t *wcur = calloc(cb / sizeof(wchar_t) + 2, sizeof(wchar_t));
+        if (wcur) {
+            if (RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)wcur, &cb) == ERROR_SUCCESS) {
+                char *cur_u8 = wide_to_utf8_alloc(wcur);
+                if (cur_u8) {
+                    const char *p = cur_u8;
+                    while (*p) {
+                        const char *semi = strchr(p, ';');
+                        size_t slen = semi ? (size_t)(semi - p) : strlen(p);
+                        if (slen > 0 && win_path_seg_equals(p, slen, dir_u8)) {
+                            found = true;
+                            break;
+                        }
+                        if (!semi) break;
+                        p = semi + 1;
+                    }
+                    free(cur_u8);
+                }
+            }
+            free(wcur);
+        }
+    }
+    RegCloseKey(hk);
+    return found;
 }
 
 static bool win_update_user_path(const char *dir_u8, bool add, bool *changed_out) {
@@ -766,19 +958,10 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
     char cur_u8[1024];
     if (!wide_to_utf8(cur_w, cur_u8, sizeof(cur_u8))) return false;
 
-    /* Stop any existing daemon first so we can safely overwrite installed send.exe */
+    /* Stop any existing daemon synchronously so we can safely overwrite installed send.exe */
     char sock_path[512];
     ls_platform_sock_path(sock_path, sizeof(sock_path));
-    char *sresp = ls_ipc_query(sock_path, "STOP");
-    if (sresp) {
-        free(sresp);
-        for (int i = 0; i < 30; i++) {
-            ls_sleep_ms(50);
-            char *chk = ls_ipc_query(sock_path, "STATUS");
-            if (!chk) break;
-            free(chk);
-        }
-    }
+    ls_stop_daemon_sync(sock_path, 4000);
 
     if (ls_strcasecmp(cur_u8, dst_exe) != 0) {
         wchar_t *wdst = utf8_to_wide_alloc(dst_exe);
@@ -834,11 +1017,7 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
 bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
     char sock_path[512];
     ls_platform_sock_path(sock_path, sizeof(sock_path));
-    char *sresp = ls_ipc_query(sock_path, "STOP");
-    if (sresp) {
-        free(sresp);
-        ls_sleep_ms(200);
-    }
+    ls_stop_daemon_sync(sock_path, 4000);
 
     char auto_det[256] = "";
     ls_autostart_disable(auto_det, sizeof(auto_det));
@@ -861,22 +1040,28 @@ bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
     wide_to_utf8(cur_w, cur_u8, sizeof(cur_u8));
 
     if (ls_strcasecmp(cur_u8, dst_exe) == 0) {
-        /* Running from the installed binary: schedule deferred self-delete after process exit */
+        /* Running from the installed binary: schedule retrying self-delete after process exit */
         SBuf cmd;
         sbuf_init(&cmd, 512);
-        sbuf_append_cstr(&cmd, "cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q ");
+        sbuf_append_cstr(&cmd, "cmd.exe /d /c \"for /l %i in (1,1,30) do @((del /f /q ");
         append_quoted_win_arg(&cmd, dst_exe);
-        sbuf_append_cstr(&cmd, " & rmdir ");
+        sbuf_append_cstr(&cmd, " >nul 2>&1) & if not exist ");
+        append_quoted_win_arg(&cmd, dst_exe);
+        sbuf_append_cstr(&cmd, " (rmdir ");
         append_quoted_win_arg(&cmd, install_dir);
+        sbuf_append_cstr(&cmd, " >nul 2>&1 & exit /b 0) & ping -n 2 127.0.0.1 >nul)\"");
         wchar_t *wcmd = !cmd.oom ? utf8_to_wide_alloc(cmd.data) : NULL;
         sbuf_free(&cmd);
         if (wcmd) {
+            wchar_t safe_cwd[512];
+            const wchar_t *cwd_ptr = win_get_safe_cwd_w(safe_cwd, 512) ? safe_cwd : NULL;
             STARTUPINFOW si;
             PROCESS_INFORMATION pi;
             memset(&si, 0, sizeof(si));
             si.cb = sizeof(si);
             memset(&pi, 0, sizeof(pi));
-            if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                               NULL, cwd_ptr, &si, &pi)) {
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
             }
@@ -1588,8 +1773,8 @@ bool ls_create_temp_png(const void *data, size_t len, char *path_out, size_t pat
 static bool is_virtual_win_adapter(const char *name, const char *desc) {
     static const char *const needles[] = {
         "loopback", "wintun", "wireguard", "tap-windows", "tailscale",
-        "zerotier", "vethernet", "hyper-v", "wsl", "docker", "vmware",
-        "virtualbox", "clash", "meta", "npcap", "teredo", "isatap"
+        "zerotier", "vethernet", "vmnet", "host-only", "wsl", "docker",
+        "clash", "mihomo", "npcap", "teredo", "isatap"
     };
     for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
         if (name && ls_strcasestr(name, needles[i]) != NULL) return true;

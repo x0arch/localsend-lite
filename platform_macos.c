@@ -106,8 +106,56 @@ bool ls_stdin_is_tty(void) {
     return isatty(STDIN_FILENO) != 0;
 }
 
+bool ls_stdout_is_tty(void) {
+    return isatty(STDOUT_FILENO) != 0;
+}
+
 bool ls_launched_standalone_console(void) {
     return false;
+}
+
+bool ls_handoff_to_installed_launcher(const char *installed_exe) {
+    (void)installed_exe;
+    return false;
+}
+
+void ls_chdir_safe_dir(void) {
+    const char *home = getenv("HOME");
+    if (!home || !*home || chdir(home) != 0) {
+        if (chdir("/") != 0) {}
+    }
+}
+
+bool ls_abspath(const char *path, char *out, size_t out_sz) {
+    if (!path || !*path || !out || out_sz == 0) return false;
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved)) {
+        snprintf(out, out_sz, "%s", resolved);
+        return true;
+    }
+    if (path[0] == '/') {
+        if (out != path) snprintf(out, out_sz, "%s", path);
+        return true;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) {
+        char combined[PATH_MAX * 2 + 2];
+        snprintf(combined, sizeof(combined), "%s/%s", cwd, path);
+        snprintf(out, out_sz, "%s", combined);
+        return true;
+    }
+    if (out != path) snprintf(out, out_sz, "%s", path);
+    return false;
+}
+
+bool ls_wait_pid_exit(int64_t pid, int timeout_ms) {
+    if (pid <= 0) return true;
+    int64_t deadline = ls_mono_ms() + (timeout_ms > 0 ? timeout_ms : 1000);
+    while (true) {
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) return true;
+        if (ls_mono_ms() >= deadline) return false;
+        ls_sleep_ms(50);
+    }
 }
 
 bool ls_localtime(time_t t, struct tm *out_tm) {
@@ -150,6 +198,7 @@ void ls_install_daemon_signals(volatile int *stop_flag) {
     memset(&sa_ign, 0, sizeof(sa_ign));
     sa_ign.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa_ign, NULL);
+    sigaction(SIGHUP, &sa_ign, NULL);
 
     struct sigaction sa_chld;
     memset(&sa_chld, 0, sizeof(sa_chld));
@@ -212,6 +261,7 @@ bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_
     if (pid < 0) return false;
     if (pid == 0) {
         setsid();
+        ls_chdir_safe_dir();
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -219,14 +269,17 @@ bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_
             dup2(devnull, STDERR_FILENO);
             if (devnull > 2) close(devnull);
         }
-        char **nargv = calloc((size_t)argc + 2, sizeof(char *));
+        char **nargv = calloc((size_t)argc + 3, sizeof(char *));
         if (!nargv) _exit(127);
         int k = 0;
+        bool has_nocon = false;
         nargv[k++] = exe;
         for (int i = 1; i < argc; i++) {
             if (i == skip_flag_idx) continue;
+            if (strcmp(argv[i], "--no-console") == 0) has_nocon = true;
             nargv[k++] = argv[i];
         }
+        if (!has_nocon) nargv[k++] = "--no-console";
         nargv[k] = NULL;
         execv(exe, nargv);
         _exit(127);
@@ -439,6 +492,10 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
         if (!ls_mkdir_p(bin_dir, false)) return false;
     }
 
+    char sock_path[512];
+    ls_platform_sock_path(sock_path, sizeof(sock_path));
+    ls_stop_daemon_sync(sock_path, 4000);
+
     char dst[PATH_MAX];
     snprintf(dst, sizeof(dst), "%s/send", bin_dir);
     if (strcmp(exe, dst) != 0 && !copy_exec_atomic_macos(exe, dst)) {
@@ -462,8 +519,7 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
 bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
     char sock_path[512];
     ls_platform_sock_path(sock_path, sizeof(sock_path));
-    char *sresp = ls_ipc_query(sock_path, "STOP");
-    free(sresp);
+    ls_stop_daemon_sync(sock_path, 4000);
 
     char dis_det[256] = "";
     ls_autostart_disable(dis_det, sizeof(dis_det));
@@ -1645,6 +1701,7 @@ void ls_clipboard_write_text(const char *text, size_t len) {
         }
     }
     close(pfd[1]);
+    if (pid > 0) waitpid(pid, NULL, 0);
 }
 
 void ls_notify_simple(const char *app_name, const char *icon,

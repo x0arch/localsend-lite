@@ -12,12 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#define LS_PATH_SEP "\\"
-#else
-#define LS_PATH_SEP "/"
-#endif
-
 static bool pem_valid_pair(const char *cert_pem, const char *key_pem) {
     if (!cert_pem || !key_pem) return false;
     BIO *cbio = BIO_new_mem_buf(cert_pem, -1);

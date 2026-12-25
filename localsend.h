@@ -225,6 +225,7 @@ typedef struct {
 } DaemonOpts;
 
 int ls_daemon_run(const DaemonOpts *opts);
+bool ls_stop_daemon_sync(const char *sock_path, int timeout_ms);
 
 /* ---- Client / CLI ---- */
 int ls_client_main(int argc, char **argv);

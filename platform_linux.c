@@ -99,8 +99,56 @@ bool ls_stdin_is_tty(void) {
     return isatty(STDIN_FILENO) != 0;
 }
 
+bool ls_stdout_is_tty(void) {
+    return isatty(STDOUT_FILENO) != 0;
+}
+
 bool ls_launched_standalone_console(void) {
     return false;
+}
+
+bool ls_handoff_to_installed_launcher(const char *installed_exe) {
+    (void)installed_exe;
+    return false;
+}
+
+void ls_chdir_safe_dir(void) {
+    const char *home = getenv("HOME");
+    if (!home || !*home || chdir(home) != 0) {
+        if (chdir("/") != 0) {}
+    }
+}
+
+bool ls_abspath(const char *path, char *out, size_t out_sz) {
+    if (!path || !*path || !out || out_sz == 0) return false;
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved)) {
+        snprintf(out, out_sz, "%s", resolved);
+        return true;
+    }
+    if (path[0] == '/') {
+        if (out != path) snprintf(out, out_sz, "%s", path);
+        return true;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) {
+        char combined[PATH_MAX * 2 + 2];
+        snprintf(combined, sizeof(combined), "%s/%s", cwd, path);
+        snprintf(out, out_sz, "%s", combined);
+        return true;
+    }
+    if (out != path) snprintf(out, out_sz, "%s", path);
+    return false;
+}
+
+bool ls_wait_pid_exit(int64_t pid, int timeout_ms) {
+    if (pid <= 0) return true;
+    int64_t deadline = ls_mono_ms() + (timeout_ms > 0 ? timeout_ms : 1000);
+    while (true) {
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) return true;
+        if (ls_mono_ms() >= deadline) return false;
+        ls_sleep_ms(50);
+    }
 }
 
 bool ls_localtime(time_t t, struct tm *out_tm) {
@@ -143,6 +191,7 @@ void ls_install_daemon_signals(volatile int *stop_flag) {
     memset(&sa_ign, 0, sizeof(sa_ign));
     sa_ign.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa_ign, NULL);
+    sigaction(SIGHUP, &sa_ign, NULL);
 
     struct sigaction sa_chld;
     memset(&sa_chld, 0, sizeof(sa_chld));
@@ -224,6 +273,7 @@ bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_
     if (pid < 0) return false;
     if (pid == 0) {
         setsid();
+        ls_chdir_safe_dir();
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -231,14 +281,17 @@ bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_
             dup2(devnull, STDERR_FILENO);
             if (devnull > 2) close(devnull);
         }
-        char **nargv = calloc((size_t)argc + 2, sizeof(char *));
+        char **nargv = calloc((size_t)argc + 3, sizeof(char *));
         if (!nargv) _exit(127);
         int k = 0;
+        bool has_nocon = false;
         nargv[k++] = exe;
         for (int i = 1; i < argc; i++) {
             if (i == skip_flag_idx) continue;
+            if (strcmp(argv[i], "--no-console") == 0) has_nocon = true;
             nargv[k++] = argv[i];
         }
+        if (!has_nocon) nargv[k++] = "--no-console";
         nargv[k] = NULL;
         execv(exe, nargv);
         _exit(127);
@@ -296,6 +349,63 @@ static void systemd_append_quoted(SBuf *sb, const char *arg) {
     sbuf_append_ch(sb, '"');
 }
 
+static bool linux_rewrite_unit_execstart(const char *unit_path, const char *exe) {
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (!ls_read_file_small(unit_path, &raw, &rlen, 65536)) return false;
+
+    const char *home = getenv("HOME");
+    char home_bin[PATH_MAX] = "";
+    if (home && *home) snprintf(home_bin, sizeof(home_bin), "%s/.local/bin/send", home);
+
+    SBuf out;
+    sbuf_init(&out, rlen + 128);
+    bool modified = false;
+    bool found_exec = false;
+
+    const char *p = raw;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        size_t trim = llen;
+        if (trim > 0 && p[trim - 1] == '\r') trim--;
+
+        if (trim >= 10 && strncmp(p, "ExecStart=", 10) == 0) {
+            found_exec = true;
+            char cur_line[PATH_MAX + 64];
+            size_t cl = trim < sizeof(cur_line) - 1 ? trim : sizeof(cur_line) - 1;
+            memcpy(cur_line, p + 10, cl);
+            cur_line[cl] = '\0';
+
+            bool matches_exe = (strncmp(cur_line, exe, strlen(exe)) == 0) &&
+                               (cur_line[strlen(exe)] == ' ' || cur_line[strlen(exe)] == '\0');
+            bool matches_pct_h = (home_bin[0] && strcmp(exe, home_bin) == 0 &&
+                                  strncmp(cur_line, "%h/.local/bin/send", 18) == 0 &&
+                                  (cur_line[18] == ' ' || cur_line[18] == '\0'));
+            if (matches_exe || matches_pct_h) {
+                sbuf_append(&out, p, llen);
+            } else {
+                sbuf_append_cstr(&out, "ExecStart=");
+                systemd_append_quoted(&out, exe);
+                sbuf_append_cstr(&out, " daemon");
+                modified = true;
+            }
+        } else {
+            sbuf_append(&out, p, llen);
+        }
+        if (nl) sbuf_append_ch(&out, '\n');
+        p = nl ? nl + 1 : p + llen;
+    }
+    free(raw);
+
+    bool ok = true;
+    if (found_exec && modified && !out.oom) {
+        ok = ls_write_atomic_file(unit_path, out.data, out.len, false);
+    }
+    sbuf_free(&out);
+    return found_exec && ok;
+}
+
 static bool linux_autostart_enable_for_exe(const char *exe, int extra_argc,
                                            const char *const *extra_argv,
                                            bool force_rewrite,
@@ -306,9 +416,13 @@ static bool linux_autostart_enable_for_exe(const char *exe, int extra_argc,
         return false;
     }
 
-    /* Preserve user's existing custom unit if already present unless extra_argv or force_rewrite given */
+    /* Preserve user's existing custom unit directives (Environment=, PartOf=, etc.) when extra_argc == 0 */
     bool exists = (access(unit_path, F_OK) == 0);
-    if (!exists || extra_argc > 0 || force_rewrite) {
+    bool updated_existing = false;
+    if (exists && extra_argc == 0) {
+        updated_existing = linux_rewrite_unit_execstart(unit_path, exe);
+    }
+    if (!exists || extra_argc > 0 || (force_rewrite && !updated_existing)) {
         char unit_dir[PATH_MAX];
         snprintf(unit_dir, sizeof(unit_dir), "%s", unit_path);
         char *sl = strrchr(unit_dir, '/');
@@ -446,6 +560,10 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
     if (!ls_mkdir_p(bin_dir, false)) return false;
     snprintf(dst, sizeof(dst), "%s/send", bin_dir);
 
+    char sock_path[512];
+    ls_platform_sock_path(sock_path, sizeof(sock_path));
+    ls_stop_daemon_sync(sock_path, 4000);
+
     if (strcmp(exe, dst) != 0 && !copy_exec_atomic_posix(exe, dst)) {
         if (detail_out && detail_sz) snprintf(detail_out, detail_sz, "failed to copy to %s", dst);
         return false;
@@ -453,6 +571,44 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
 
     char auto_det[512] = "";
     linux_autostart_enable_for_exe(dst, extra_argc, extra_argv, true, auto_det, sizeof(auto_det));
+
+    /* Fallback for non-systemd environments: start installed copy directly if IPC is not up */
+    char *probe = ls_ipc_query(sock_path, "STATUS");
+    if (probe) {
+        free(probe);
+    } else {
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            ls_chdir_safe_dir();
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+            char *nargv[24];
+            int k = 0;
+            nargv[k++] = dst;
+            nargv[k++] = "daemon";
+            nargv[k++] = "--no-console";
+            for (int i = 0; i < extra_argc && k < 23; i++) {
+                if (extra_argv[i]) nargv[k++] = (char *)extra_argv[i];
+            }
+            nargv[k] = NULL;
+            execv(dst, nargv);
+            _exit(127);
+        }
+        for (int w = 0; w < 60; w++) {
+            probe = ls_ipc_query(sock_path, "STATUS");
+            if (probe) {
+                free(probe);
+                break;
+            }
+            ls_sleep_ms(50);
+        }
+    }
 
     const char *path_env = getenv("PATH");
     bool in_path = (path_env && strstr(path_env, bin_dir) != NULL);
@@ -467,8 +623,7 @@ bool ls_install_self(int extra_argc, const char *const *extra_argv,
 bool ls_uninstall_self(char *detail_out, size_t detail_sz) {
     char sock_path[512];
     ls_platform_sock_path(sock_path, sizeof(sock_path));
-    char *sresp = ls_ipc_query(sock_path, "STOP");
-    free(sresp);
+    ls_stop_daemon_sync(sock_path, 4000);
 
     char dis_det[256] = "";
     ls_autostart_disable(dis_det, sizeof(dis_det));

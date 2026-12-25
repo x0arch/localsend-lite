@@ -54,6 +54,7 @@ typedef struct {
     LsIpcServer *ipc_srv;
     int64_t pair_until;
     int64_t guest_until;
+    int64_t last_announce_ms;
     PeerInfo peers[LS_MAX_PEERS];
     int peer_count;
     LanIface mcast_joined[16];
@@ -91,11 +92,7 @@ const char *ls_default_alias(char *buf, size_t sz) {
         char cfg[512];
         if (ls_get_config_dir(cfg, sizeof(cfg))) {
             char apath[560];
-#ifdef _WIN32
-            snprintf(apath, sizeof(apath), "%s\\alias", cfg);
-#else
-            snprintf(apath, sizeof(apath), "%s/alias", cfg);
-#endif
+            snprintf(apath, sizeof(apath), "%s" LS_PATH_SEP "alias", cfg);
             char *raw = NULL;
             size_t rlen = 0;
             if (ls_read_file_small(apath, &raw, &rlen, 256)) {
@@ -283,22 +280,26 @@ static void save_last_peer(const DaemonState *st, const PeerInfo *p) {
     sbuf_free(&sb);
 }
 
-static void upsert_peer(DaemonState *st, const JVal *obj, const char *ip, const char *verified_fp, bool persist) {
+static void upsert_peer(DaemonState *st, const JVal *obj, const char *ip,
+                        const char *verified_fp, uint16_t default_port, bool persist) {
     if (!obj || obj->type != J_OBJECT || !ip || !*ip) return;
     const char *fp = (verified_fp && *verified_fp) ? verified_fp : jstr(jobj_get(obj, "fingerprint"));
     if (!fp || strcmp(fp, st->crypto.fingerprint) == 0) return;
 
     const char *alias = jstr(jobj_get(obj, "alias"));
     if (!alias || !*alias) alias = ip;
-    uint16_t port = (uint16_t)jint(jobj_get(obj, "port"), LS_DEFAULT_PORT);
-    if (port == 0) port = LS_DEFAULT_PORT;
+    int64_t json_port = jint(jobj_get(obj, "port"), 0);
     const char *model = jstr(jobj_get(obj, "deviceModel"));
     const char *dtype = jstr(jobj_get(obj, "deviceType"));
+
+    uint16_t match_port = (json_port > 0 && json_port <= 65535)
+        ? (uint16_t)json_port
+        : (default_port > 0 ? default_port : LS_DEFAULT_PORT);
 
     int idx = -1;
     for (int i = 0; i < st->peer_count; i++) {
         if ((fp && *fp && strcmp(st->peers[i].fingerprint, fp) == 0) ||
-            (strcmp(st->peers[i].ip, ip) == 0 && st->peers[i].port == port)) {
+            (strcmp(st->peers[i].ip, ip) == 0 && st->peers[i].port == match_port)) {
             idx = i;
             break;
         }
@@ -314,6 +315,11 @@ static void upsert_peer(DaemonState *st, const JVal *obj, const char *ip, const 
             idx = oldest;
         }
     }
+
+    uint16_t prev_port = st->peers[idx].port;
+    uint16_t port = (json_port > 0 && json_port <= 65535)
+        ? (uint16_t)json_port
+        : (default_port > 0 ? default_port : (prev_port > 0 ? prev_port : LS_DEFAULT_PORT));
 
     PeerInfo *p = &st->peers[idx];
     memset(p, 0, sizeof(*p));
@@ -394,7 +400,7 @@ static void free_session(DaemonState *st, RxSession *s) {
         for (int i = 0; i < s->file_count; i++) {
             if (!s->files[i].completed && s->files[i].token[0]) {
                 char part[1200];
-                snprintf(part, sizeof(part), "%s/.localsend-%s.part", st->opts.dest_dir, s->files[i].token);
+                snprintf(part, sizeof(part), "%s" LS_PATH_SEP ".localsend-%s.part", st->opts.dest_dir, s->files[i].token);
                 ls_unlink_file(part);
             }
         }
@@ -446,7 +452,6 @@ static void maybe_pair_device(DaemonState *st, const JVal *info, const char *pee
     if (paired_label && label_sz > 0) paired_label[0] = '\0';
     if (ls_mono_sec() >= st->pair_until) return;
     if (ls_is_trusted_fp(&st->crypto, peer_fp)) {
-        st->pair_until = 0;
         return;
     }
     const char *alias = info ? jstr(jobj_get(info, "alias")) : NULL;
@@ -503,7 +508,7 @@ static bool handle_prepare_upload(DaemonState *st, Conn *c, HttpReq *req,
     ls_mutex_lock(&st->mu);
     maybe_pair_device(st, info, peer_fp, paired_label, sizeof(paired_label));
     peer_trusted = ls_is_trusted_fp(&st->crypto, peer_fp);
-    if (info && info->type == J_OBJECT && peer_trusted) upsert_peer(st, info, peer_ip, peer_fp, true);
+    if (info && info->type == J_OBJECT && peer_trusted) upsert_peer(st, info, peer_ip, peer_fp, 0, true);
     snprintf(dest_dir, sizeof(dest_dir), "%s", st->opts.dest_dir);
     no_desktop = st->opts.no_desktop;
     ls_mutex_unlock(&st->mu);
@@ -526,7 +531,7 @@ static bool handle_prepare_upload(DaemonState *st, Conn *c, HttpReq *req,
                 ls_random_hex(tok, 16);
                 char part_path[1200], final_path[1024];
                 ls_mkdir_p(dest_dir, false);
-                snprintf(part_path, sizeof(part_path), "%s/.localsend-%s.part", dest_dir, tok);
+                snprintf(part_path, sizeof(part_path), "%s" LS_PATH_SEP ".localsend-%s.part", dest_dir, tok);
                 ls_file_t f = ls_create_part_file(part_path);
                 bool saved = false;
                 if (ls_file_valid(f)) {
@@ -743,7 +748,7 @@ static bool handle_upload(DaemonState *st, Conn *c, HttpReq *req,
 
     ls_mkdir_p(dest_dir, false);
     char part_path[1200];
-    snprintf(part_path, sizeof(part_path), "%s/.localsend-%s.part", dest_dir, token_copy);
+    snprintf(part_path, sizeof(part_path), "%s" LS_PATH_SEP ".localsend-%s.part", dest_dir, token_copy);
     ls_file_t f = ls_create_part_file(part_path);
     if (!ls_file_valid(f)) {
         abort_upload_slot(st, sid, fid);
@@ -976,7 +981,7 @@ static void handle_tcp_client(DaemonState *st, ls_sock_t client_sock, const stru
                 if (doc && doc->root && doc->root->type == J_OBJECT) {
                     maybe_pair_device(st, doc->root, peer_fp, paired_label, sizeof(paired_label));
                     if (ls_is_trusted_fp(&st->crypto, peer_fp)) {
-                        upsert_peer(st, doc->root, peer_ip, peer_fp, true);
+                        upsert_peer(st, doc->root, peer_ip, peer_fp, 0, true);
                     }
                 }
                 no_desktop = st->opts.no_desktop;
@@ -1037,9 +1042,9 @@ typedef struct {
     bool guest;
 } RegTask;
 
-static void remove_reg_inflight(DaemonState *st, const char *ip) {
+static void remove_reg_inflight(DaemonState *st, const char *key) {
     for (int i = 0; i < st->reg_inflight_count; i++) {
-        if (strcmp(st->reg_inflight[i], ip) == 0) {
+        if (strcmp(st->reg_inflight[i], key) == 0) {
             if (i + 1 < st->reg_inflight_count) {
                 memmove(st->reg_inflight[i], st->reg_inflight[i + 1],
                         (size_t)(st->reg_inflight_count - i - 1) * sizeof(st->reg_inflight[0]));
@@ -1053,6 +1058,8 @@ static void remove_reg_inflight(DaemonState *st, const char *ip) {
 static void register_worker_main(void *arg) {
     RegTask *task = (RegTask *)arg;
     DaemonState *st = task->st;
+    char inflight_key[64];
+    snprintf(inflight_key, sizeof(inflight_key), "%.48s:%u", task->ip, (unsigned)task->port);
 
     SSL_CTX *cctx = ls_make_client_ctx(&task->crypto_snap);
     if (cctx) {
@@ -1075,14 +1082,18 @@ static void register_worker_main(void *arg) {
                 }
             }
             if (ok) {
-                if (task->pairing && resp.body && ls_is_valid_hex64(resp.peer_fp)) {
+                if (resp.body && ls_is_valid_hex64(resp.peer_fp)) {
                     JDoc *rdoc = json_parse(resp.body, resp.body_len);
-                    if (rdoc && rdoc->root) {
+                    if (rdoc && rdoc->root && rdoc->root->type == J_OBJECT) {
                         char paired_label[128] = "";
                         bool no_desktop = false;
                         ls_mutex_lock(&st->mu);
-                        maybe_pair_device(st, rdoc->root, resp.peer_fp, paired_label, sizeof(paired_label));
-                        upsert_peer(st, rdoc->root, task->ip, resp.peer_fp, true);
+                        if (task->pairing) {
+                            maybe_pair_device(st, rdoc->root, resp.peer_fp, paired_label, sizeof(paired_label));
+                        }
+                        if (ls_is_trusted_fp(&st->crypto, resp.peer_fp)) {
+                            upsert_peer(st, rdoc->root, task->ip, resp.peer_fp, task->port, true);
+                        }
                         no_desktop = st->opts.no_desktop;
                         ls_mutex_unlock(&st->mu);
                         notify_paired_device(no_desktop, paired_label);
@@ -1098,7 +1109,7 @@ static void register_worker_main(void *arg) {
     }
 
     ls_mutex_lock(&st->mu);
-    remove_reg_inflight(st, task->ip);
+    remove_reg_inflight(st, inflight_key);
     st->active_workers--;
     ls_cond_broadcast(&st->workers_cv);
     ls_mutex_unlock(&st->mu);
@@ -1142,16 +1153,18 @@ static void handle_udp_mcast(DaemonState *st) {
     bool announce = jbool(jobj_get(doc->root, "announce"), false);
     uint16_t pport = (uint16_t)jint(jobj_get(doc->root, "port"), LS_DEFAULT_PORT);
 
-    if (trusted) upsert_peer(st, doc->root, ip, fp, true);
+    if (trusted) upsert_peer(st, doc->root, ip, fp, pport, true);
     LsCrypto crypto_snap = st->crypto;
     ls_mutex_unlock(&st->mu);
     json_free(doc);
 
-    if (announce && pport > 0) {
+    if ((announce || (pairing && !trusted)) && pport > 0) {
+        char inflight_key[64];
+        snprintf(inflight_key, sizeof(inflight_key), "%.48s:%u", ip, (unsigned)pport);
         ls_mutex_lock(&st->mu);
         bool inflight = false;
         for (int i = 0; i < st->reg_inflight_count; i++) {
-            if (strcmp(st->reg_inflight[i], ip) == 0) {
+            if (strcmp(st->reg_inflight[i], inflight_key) == 0) {
                 inflight = true;
                 break;
             }
@@ -1161,7 +1174,7 @@ static void handle_udp_mcast(DaemonState *st) {
                          st->reg_inflight_count < LS_MAX_WORKERS;
         RegTask *task = can_spawn ? calloc(1, sizeof(*task)) : NULL;
         if (task) {
-            snprintf(st->reg_inflight[st->reg_inflight_count++], sizeof(st->reg_inflight[0]), "%s", ip);
+            snprintf(st->reg_inflight[st->reg_inflight_count++], sizeof(st->reg_inflight[0]), "%s", inflight_key);
             st->active_workers++;
         }
         ls_mutex_unlock(&st->mu);
@@ -1176,7 +1189,7 @@ static void handle_udp_mcast(DaemonState *st) {
 
             if (!ls_thread_spawn_detached(register_worker_main, task)) {
                 ls_mutex_lock(&st->mu);
-                remove_reg_inflight(st, ip);
+                remove_reg_inflight(st, inflight_key);
                 st->active_workers--;
                 ls_cond_broadcast(&st->workers_cv);
                 ls_mutex_unlock(&st->mu);
@@ -1205,6 +1218,13 @@ static void handle_ipc_client(DaemonState *st, ls_ipc_conn_t c) {
     if (strcmp(cmd, "PAIR") == 0) {
         st->pair_until = ls_mono_sec() + 180;
         do_mcast = true;
+        sbuf_append_cstr(&out, "OK\n");
+    } else if (strcmp(cmd, "PAIR_DONE") == 0) {
+        st->pair_until = 0;
+        st->crypto.trusted_mtime_sec = 0;
+        st->crypto.trusted_mtime_nsec = 0;
+        st->crypto.trusted_file_id = 0;
+        ls_trust_reload(&st->crypto);
         sbuf_append_cstr(&out, "OK\n");
     } else if (strncmp(cmd, "GUEST", 5) == 0) {
         if (cmd[5] == ' ') {
@@ -1307,7 +1327,12 @@ static void handle_ipc_client(DaemonState *st, ls_ipc_conn_t c) {
     }
     ls_mutex_unlock(&st->mu);
 
-    if (do_mcast) send_mcast_announce(st, true);
+    if (do_mcast) {
+        ls_mutex_lock(&st->mu);
+        st->last_announce_ms = ls_mono_ms();
+        ls_mutex_unlock(&st->mu);
+        send_mcast_announce(st, true);
+    }
 
     ls_ipc_write_all(c, out.data, out.len);
     sbuf_free(&out);
@@ -1340,6 +1365,44 @@ static void tcp_worker_main(void *arg) {
     ls_mutex_unlock(&st->mu);
 }
 
+bool ls_stop_daemon_sync(const char *sock_path, int timeout_ms) {
+    if (!sock_path || !*sock_path) return false;
+    int64_t deadline = ls_mono_ms() + (timeout_ms > 0 ? timeout_ms : 4000);
+    int64_t pid = 0;
+
+    char *sraw = ls_ipc_query(sock_path, "STATUS");
+    if (!sraw) return true;
+    JDoc *doc = json_parse(sraw, strlen(sraw));
+    free(sraw);
+    if (doc && doc->root) {
+        pid = jint(jobj_get(doc->root, "pid"), 0);
+    }
+    json_free(doc);
+
+    char *resp = ls_ipc_query(sock_path, "STOP");
+    bool ok = (resp && strncmp(resp, "OK", 2) == 0);
+    free(resp);
+    if (!ok) {
+        char *chk = ls_ipc_query(sock_path, "STATUS");
+        if (!chk) return true;
+        free(chk);
+        return false;
+    }
+
+    while (ls_mono_ms() < deadline) {
+        char *chk = ls_ipc_query(sock_path, "STATUS");
+        if (!chk) break;
+        free(chk);
+        ls_sleep_ms(50);
+    }
+    if (pid > 0) {
+        int64_t rem = deadline - ls_mono_ms();
+        if (rem < 200) rem = 200;
+        return ls_wait_pid_exit(pid, (int)rem);
+    }
+    return true;
+}
+
 int ls_daemon_run(const DaemonOpts *opts) {
     if (opts->no_console) ls_detach_console_if_needed();
     g_stop = 0;
@@ -1356,6 +1419,10 @@ int ls_daemon_run(const DaemonOpts *opts) {
     if (!st.opts.dest_dir[0]) ls_default_downloads_dir(st.opts.dest_dir, sizeof(st.opts.dest_dir));
     if (!st.opts.sock_path[0]) ls_default_sock_path(st.opts.sock_path, sizeof(st.opts.sock_path));
     if (!st.opts.alias[0]) ls_default_alias(st.opts.alias, sizeof(st.opts.alias));
+
+    ls_abspath(st.opts.dest_dir, st.opts.dest_dir, sizeof(st.opts.dest_dir));
+    ls_abspath(st.opts.sock_path, st.opts.sock_path, sizeof(st.opts.sock_path));
+    ls_chdir_safe_dir();
 
     if (!ls_crypto_init(&st.crypto, true, false)) {
         ls_eprintf("%s\n", LS_TR("localsend-lite: ошибка инициализации TLS-сертификата",
@@ -1417,15 +1484,27 @@ int ls_daemon_run(const DaemonOpts *opts) {
     ls_trim_heap();
 
     if (!st.opts.no_console && !st.opts.no_desktop) {
-        ls_printf(LS_TR("Приёмник localsend-lite запущен (порт %u, имя \"%s\", папка %s)\n"
-                        "Это консольный режим (Ctrl+C остановит его). Для фона: `send start` или `send autostart on`.\n",
-                        "localsend-lite daemon listening on port %u (alias: \"%s\", dir: %s)\n"
-                        "Foreground mode (Ctrl+C stops it). For background: `send start` or `send autostart on`.\n"),
-                  (unsigned)st.opts.port, st.opts.alias, st.opts.dest_dir);
+        if (ls_stdout_is_tty()) {
+            ls_printf(LS_TR("Приёмник localsend-lite запущен (порт %u, имя \"%s\", папка %s)\n"
+                            "Это консольный режим (Ctrl+C остановит его). Для фона: `send start` или `send autostart on`.\n",
+                            "localsend-lite daemon listening on port %u (alias: \"%s\", dir: %s)\n"
+                            "Foreground mode (Ctrl+C stops it). For background: `send start` or `send autostart on`.\n"),
+                      (unsigned)st.opts.port, st.opts.alias, st.opts.dest_dir);
+        } else {
+            ls_printf("localsend-lite daemon listening on port %u (alias: \"%s\", dir: %s)\n",
+                      (unsigned)st.opts.port, st.opts.alias, st.opts.dest_dir);
+        }
     }
 
     while (!g_stop) {
-        int poll_ms = (!st.opts.loopback_only && st.mcast_joined_count == 0) ? 2000 : 15000;
+        int64_t now_s = ls_mono_sec();
+        ls_mutex_lock(&st.mu);
+        bool active_window = (now_s < st.pair_until || now_s < st.guest_until);
+        ls_mutex_unlock(&st.mu);
+
+        int poll_ms = active_window
+            ? 2500
+            : ((!st.opts.loopback_only && st.mcast_joined_count == 0) ? 2000 : 15000);
         LsPollEvents ev;
         int pr = ls_poller_wait(poller, poll_ms, &ev);
         if (pr < 0) {
@@ -1437,12 +1516,21 @@ int ls_daemon_run(const DaemonOpts *opts) {
         }
         if (pr == 0) {
             if (g_stop) break;
+            bool reannounce = false;
             ls_mutex_lock(&st.mu);
             prune_expired_sessions(&st);
             if (!st.opts.loopback_only) {
                 ls_udp_sync_mcast(st.udp_sock, false, st.mcast_joined, &st.mcast_joined_count, 16, false);
             }
+            int64_t ns = ls_mono_sec();
+            int64_t nms = ls_mono_ms();
+            if ((ns < st.pair_until || ns < st.guest_until) &&
+                (nms - st.last_announce_ms >= 2500)) {
+                st.last_announce_ms = nms;
+                reannounce = true;
+            }
             ls_mutex_unlock(&st.mu);
+            if (reannounce) send_mcast_announce(&st, true);
             continue;
         }
         if (ev.tcp_ready) {
@@ -1490,6 +1578,12 @@ int ls_daemon_run(const DaemonOpts *opts) {
         }
     }
 
+    /* Release listening sockets and IPC endpoint immediately before draining workers */
+    ls_poller_destroy(poller);
+    ls_ipc_server_close(st.ipc_srv);
+    ls_sock_close(st.udp_sock);
+    ls_sock_close(st.tcp_sock);
+
     int64_t dl_ms = ls_mono_ms() + 3000;
     ls_mutex_lock(&st.mu);
     while (st.active_workers > 0) {
@@ -1504,10 +1598,6 @@ int ls_daemon_run(const DaemonOpts *opts) {
     }
     ls_mutex_unlock(&st.mu);
 
-    ls_poller_destroy(poller);
-    ls_ipc_server_close(st.ipc_srv);
-    ls_sock_close(st.udp_sock);
-    ls_sock_close(st.tcp_sock);
     ls_cond_destroy(&st.workers_cv);
     ls_mutex_destroy(&st.mu);
     ls_crypto_free(&st.crypto);

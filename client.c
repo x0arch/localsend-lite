@@ -376,22 +376,33 @@ static void append_client_info(const LsCrypto *crypto, uint16_t port, int announ
     sbuf_append_ch(sb, '}');
 }
 
+static bool daemon_is_pairing(const char *sock_path) {
+    char *sraw = ls_ipc_query(sock_path, "STATUS");
+    if (!sraw) return false;
+    JDoc *doc = json_parse(sraw, strlen(sraw));
+    free(sraw);
+    bool pairing = (doc && doc->root) ? jbool(jobj_get(doc->root, "pairing"), false) : false;
+    json_free(doc);
+    return pairing;
+}
+
 static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const char *to_filter,
-                                int wait_sec, bool guest_mode, bool use_notify, uint32_t *notify_id,
-                                PeerInfo *out, bool *cancelled) {
+                                int wait_sec, bool guest_mode, bool allow_untrusted, bool use_notify,
+                                uint32_t *notify_id, PeerInfo *out, bool *cancelled) {
     if (cancelled) *cancelled = false;
+    bool require_trusted = !(guest_mode || allow_untrusted);
 
     char direct_ip[64];
     uint16_t direct_port = LS_DEFAULT_PORT;
     if (parse_direct_target(to_filter, direct_ip, sizeof(direct_ip), &direct_port)) {
-        if (probe_peer_info(crypto, direct_ip, direct_port, !guest_mode, out, 1000)) return true;
+        if (probe_peer_info(crypto, direct_ip, direct_port, require_trusted, out, 1000)) return true;
     }
 
     PeerInfo found[LS_MAX_PEERS];
     int found_count = 0;
-    bool need_all = guest_mode || (to_filter == NULL && crypto->trusted_count > 1);
+    bool need_all = guest_mode || allow_untrusted || (to_filter == NULL && crypto->trusted_count > 1);
 
-    if (!guest_mode) {
+    if (!guest_mode && !allow_untrusted) {
         found_count = fast_collect_cached_peers(crypto, sock_path, to_filter, found, LS_MAX_PEERS, !need_all);
         if (!need_all && found_count == 1) {
             *out = found[0];
@@ -402,7 +413,7 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
     ls_sock_t udp_sock = LS_INVALID_SOCK;
     SBuf mcast_msg;
     memset(&mcast_msg, 0, sizeof(mcast_msg));
-    if (guest_mode) {
+    if (guest_mode || allow_untrusted) {
         udp_sock = ls_udp_open(0, false);
         sbuf_init(&mcast_msg, 256);
         append_client_info(crypto, LS_DEFAULT_PORT, 1, &mcast_msg);
@@ -415,12 +426,12 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
     bool announced_wait = false;
     int iter = 0;
     while (true) {
-        if (guest_mode && ls_sock_valid(udp_sock) && !mcast_msg.oom) {
+        if ((guest_mode || allow_untrusted) && ls_sock_valid(udp_sock) && !mcast_msg.oom) {
             ls_udp_send_mcast(udp_sock, LS_DEFAULT_PORT, mcast_msg.data, mcast_msg.len, false);
         }
         if (iter == 0 || (iter % 3) == 0) {
             PeerInfo scanned[LS_MAX_PEERS];
-            int sc = scan_lan_subnet(crypto, LS_DEFAULT_PORT, to_filter, !guest_mode, scanned, LS_MAX_PEERS, !need_all);
+            int sc = scan_lan_subnet(crypto, LS_DEFAULT_PORT, to_filter, require_trusted, scanned, LS_MAX_PEERS, !need_all);
             for (int i = 0; i < sc; i++) {
                 add_unique_peer(found, &found_count, LS_MAX_PEERS, &scanned[i]);
             }
@@ -457,10 +468,10 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
             } else if (!use_notify && wait_sec > 1) {
                 if (ls_is_ru()) {
                     ls_eprintf("Ожидание %sустройства (до %d с)...\n",
-                               guest_mode ? "гостевого " : "доверенного ", wait_sec);
+                               (guest_mode || allow_untrusted) ? "гостевого/нового " : "доверенного ", wait_sec);
                 } else {
                     ls_eprintf("Waiting for %s device (up to %d s)...\n",
-                               guest_mode ? "guest" : "trusted", wait_sec);
+                               (guest_mode || allow_untrusted) ? "new/guest" : "trusted", wait_sec);
                 }
             }
         }
@@ -470,7 +481,7 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
         iter++;
     }
 
-    if (guest_mode) {
+    if (guest_mode || allow_untrusted) {
         sbuf_free(&mcast_msg);
         if (ls_sock_valid(udp_sock)) ls_sock_close(udp_sock);
     }
@@ -663,6 +674,7 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
 /* ---- Subcommands ---- */
 
 static int cmd_status(LsCrypto *crypto, const char *sock_path) {
+    ls_trust_reload(crypto);
     int h_sent = 0, h_recv = 0, h_fail = 0;
     ls_history_stats(crypto, &h_sent, &h_recv, &h_fail);
     bool auto_en = false;
@@ -817,8 +829,8 @@ static void resolve_daemon_alias(const char *sock_path, char *out, size_t out_sz
 static int cmd_pair(const char *sock_path) {
     char *resp = ls_ipc_query(sock_path, "PAIR");
     if (!resp) {
-        ls_eprintf("%s\n", LS_TR("send: демон localsend-lite не запущен",
-                                 "send: localsend-lite daemon is not running"));
+        ls_eprintf("%s\n", LS_TR("send: демон localsend-lite не запущен (запусти `send start` или `send install`)",
+                                 "send: localsend-lite daemon is not running (run `send start` or `send install`)"));
         return 1;
     }
     bool ok = (strncmp(resp, "OK", 2) == 0);
@@ -835,6 +847,10 @@ static int cmd_pair(const char *sock_path) {
                     "Pairing window open for 3 minutes.\n"
                     "Open LocalSend on the new device or send any file to \"%s\".\n"),
               def_alias);
+#ifdef _WIN32
+    ls_printf("%s\n", LS_TR("Если появится запрос Брандмауэра Windows — разреши доступ для send.exe.",
+                            "If Windows Firewall prompts, allow access for send.exe on your network."));
+#endif
     return 0;
 }
 
@@ -856,8 +872,8 @@ static int cmd_guest(const char *sock_path, const char *arg) {
 
     char *resp = ls_ipc_query(sock_path, cmd);
     if (!resp) {
-        ls_eprintf("%s\n", LS_TR("send: демон localsend-lite не запущен",
-                                 "send: localsend-lite daemon is not running"));
+        ls_eprintf("%s\n", LS_TR("send: демон localsend-lite не запущен (запусти `send start` или `send install`)",
+                                 "send: localsend-lite daemon is not running (run `send start` or `send install`)"));
         return 1;
     }
     bool is_off = (strncmp(resp, "OFF", 3) == 0);
@@ -899,15 +915,14 @@ static int cmd_untrust(LsCrypto *crypto, const char *sock_path, const char *quer
 }
 
 static int cmd_stop(const char *sock_path) {
-    char *resp = ls_ipc_query(sock_path, "STOP");
-    if (!resp) {
+    char *chk = ls_ipc_query(sock_path, "STATUS");
+    if (!chk) {
         ls_printf("%s\n", LS_TR("Демон localsend-lite уже остановлен.",
                                 "localsend-lite daemon is not running."));
         return 0;
     }
-    bool ok = (strncmp(resp, "OK", 2) == 0);
-    free(resp);
-    if (!ok) {
+    free(chk);
+    if (!ls_stop_daemon_sync(sock_path, 4000)) {
         ls_eprintf("%s\n", LS_TR("send: не удалось остановить демон",
                                  "send: failed to stop daemon"));
         return 1;
@@ -1158,7 +1173,7 @@ static int cmd_autostart(int argc, char **argv) {
     return 2;
 }
 
-static int cmd_install(int argc, char **argv) {
+static int cmd_install_ex(int argc, char **argv, char *installed_out, size_t installed_sz) {
     const char *extra_argv[16];
     int extra_argc = 0;
     for (int i = 2; i < argc; i++) {
@@ -1182,6 +1197,7 @@ static int cmd_install(int argc, char **argv) {
                    detail[0] ? detail : "error");
         return 1;
     }
+    if (installed_out && installed_sz) snprintf(installed_out, installed_sz, "%s", installed);
     ls_printf(LS_TR("Установлено: %s\n", "Installed: %s\n"), installed);
     if (detail[0]) ls_printf("%s\n", detail);
 #ifdef _WIN32
@@ -1192,6 +1208,10 @@ static int cmd_install(int argc, char **argv) {
                             "Done! You can delete the downloaded folder and run `send` from any directory."));
 #endif
     return 0;
+}
+
+static int cmd_install(int argc, char **argv) {
+    return cmd_install_ex(argc, argv, NULL, 0);
 }
 
 static int cmd_uninstall(void) {
@@ -1245,11 +1265,19 @@ static void print_usage(void) {
     }
 }
 
-static int run_interactive_launcher(const char *argv0) {
+static int run_interactive_launcher(const char *argv0, bool just_installed) {
+    ls_chdir_safe_dir();
     char sock_path[512];
     ls_default_sock_path(sock_path, sizeof(sock_path));
 
     ls_printf("LocalSend Lite\n\n");
+    if (just_installed) {
+        ls_printf("%s\n\n", LS_TR(
+            "Установка завершена! Это окно работает из установленной копии.\n"
+            "Скачанную папку теперь можно безопасно удалить.",
+            "Installation complete! This window is running from the installed copy.\n"
+            "You can safely delete the downloaded folder now."));
+    }
     print_usage();
 
     LsCrypto crypto;
@@ -1267,7 +1295,8 @@ static int run_interactive_launcher(const char *argv0) {
             "  3) Гостевой режим (guest, вкл/выкл)\n"
             "  4) История передач (history)\n"
             "  5) Показать статус (status)\n"
-            "  6) Удалить из системы и автозапуска (uninstall)\n"
+            "  6) Очистить историю передач (history clear)\n"
+            "  7) Удалить из системы и автозапуска (uninstall)\n"
             "  Enter) Выход\n"
             "Выбор: ",
             "\nQuick actions:\n"
@@ -1276,7 +1305,8 @@ static int run_interactive_launcher(const char *argv0) {
             "  3) Toggle guest receive mode (3 min)\n"
             "  4) Show transfer history\n"
             "  5) Show status\n"
-            "  6) Uninstall (remove PATH, autostart, and binary)\n"
+            "  6) Clear transfer history\n"
+            "  7) Uninstall (remove PATH, autostart, and binary)\n"
             "  Enter) Exit\n"
             "Choice: "));
 
@@ -1289,8 +1319,12 @@ static int run_interactive_launcher(const char *argv0) {
         }
         ls_printf("\n");
         if (*p == '1') {
+            char installed_path[1024] = "";
             char *a[] = { (char *)argv0, "install", NULL };
-            cmd_install(2, a);
+            if (cmd_install_ex(2, a, installed_path, sizeof(installed_path)) == 0 &&
+                installed_path[0] && ls_handoff_to_installed_launcher(installed_path)) {
+                break;
+            }
         } else if (*p == '2') {
             cmd_pair(sock_path);
         } else if (*p == '3') {
@@ -1300,11 +1334,22 @@ static int run_interactive_launcher(const char *argv0) {
             cmd_history(&crypto, 3, a);
         } else if (*p == '5' && has_crypto) {
             cmd_status(&crypto, sock_path);
-        } else if (*p == '6') {
-            cmd_uninstall();
+        } else if (*p == '6' && has_crypto) {
+            char *a[] = { (char *)argv0, "history", "clear", NULL };
+            cmd_history(&crypto, 3, a);
+        } else if (*p == '7') {
+            if (cmd_uninstall() == 0) {
+#ifdef _WIN32
+                ls_printf("%s", LS_TR("\nНажми Enter, чтобы завершить удаление и закрыть окно...",
+                                      "\nPress Enter to finish uninstall and close this window..."));
+                char wait_buf[32];
+                ls_readline(wait_buf, sizeof(wait_buf));
+                break;
+#endif
+            }
         } else {
-            ls_printf("%s\n", LS_TR("Введи цифру 1-6 или Enter для выхода.",
-                                    "Enter 1-6 or press Enter to exit."));
+            ls_printf("%s\n", LS_TR("Введи цифру 1-7 или Enter для выхода.",
+                                    "Enter 1-7 or press Enter to exit."));
         }
     }
 
@@ -1313,9 +1358,12 @@ static int run_interactive_launcher(const char *argv0) {
 }
 
 int ls_client_main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--launcher-installed") == 0) {
+        return run_interactive_launcher(argv[0], true);
+    }
     if (argc < 2) {
         if (ls_launched_standalone_console()) {
-            return run_interactive_launcher(argv[0]);
+            return run_interactive_launcher(argv[0], false);
         }
         print_usage();
         return 1;
@@ -1503,7 +1551,8 @@ int ls_client_main(int argc, char **argv) {
     uint32_t notify_id = 0;
     PeerInfo peer;
     bool cancelled = false;
-    if (!resolve_target_peer(&crypto, sock_path, to_filter, wait_sec, guest_mode,
+    bool pairing_active = (!guest_mode && daemon_is_pairing(sock_path));
+    if (!resolve_target_peer(&crypto, sock_path, to_filter, wait_sec, guest_mode, pairing_active,
                              use_notify, &notify_id, &peer, &cancelled)) {
         if (cancelled) {
             ls_printf("%s\n", LS_TR("Отправка отменена.", "Transfer cancelled."));
@@ -1526,11 +1575,28 @@ int ls_client_main(int argc, char **argv) {
     char err_buf[256] = "";
     bool ok = false;
     bool peer_trusted = ls_is_trusted_fp(&crypto, peer.fingerprint);
+    bool newly_paired = false;
+    char paired_label[128] = "";
+    if (!guest_mode && pairing_active && !peer_trusted && ls_is_valid_hex64(peer.fingerprint)) {
+        if (peer.alias[0] && peer.device_model[0]) {
+            snprintf(paired_label, sizeof(paired_label), "%.60s (%.60s)", peer.alias, peer.device_model);
+        } else {
+            snprintf(paired_label, sizeof(paired_label), "%.120s", peer.alias[0] ? peer.alias : "Paired Device");
+        }
+        newly_paired = true;
+    }
+    bool require_trusted = !(guest_mode || pairing_active);
     if (text_arg) {
-        ok = send_text_to_peer(&crypto, &peer, !guest_mode, text_arg, err_buf, sizeof(err_buf));
+        ok = send_text_to_peer(&crypto, &peer, require_trusted, text_arg, err_buf, sizeof(err_buf));
         record_client_history(&crypto, from_clip ? "clip" : "text", ok, &peer,
                               1, (int64_t)strlen(text_arg), "[text]", ok ? "" : err_buf);
         if (ok) {
+            if (newly_paired && ls_add_trusted_fp(&crypto, peer.fingerprint, paired_label)) {
+                peer_trusted = true;
+                char *pdone = ls_ipc_query(sock_path, "PAIR_DONE");
+                free(pdone);
+                ls_printf(LS_TR("Привязано устройство: %s\n", "Paired device: %s\n"), paired_label);
+            }
             if (peer_trusted) ls_usage_increment(&crypto, peer.fingerprint);
             ls_printf(LS_TR("Отправлено сообщение на %s (%s)\n", "Sent text message to %s (%s)\n"),
                       peer.alias, peer.ip);
@@ -1542,7 +1608,7 @@ int ls_client_main(int argc, char **argv) {
             }
         }
     } else {
-        ok = send_files_to_peer(&crypto, &peer, !guest_mode, &list, use_notify, &notify_id, err_buf, sizeof(err_buf));
+        ok = send_files_to_peer(&crypto, &peer, require_trusted, &list, use_notify, &notify_id, err_buf, sizeof(err_buf));
         char hist_item[256];
         if (list.count == 1) {
             snprintf(hist_item, sizeof(hist_item), "%.255s", list.items[0].rel_name);
@@ -1553,6 +1619,12 @@ int ls_client_main(int argc, char **argv) {
                               from_clip ? "clip" : (list.count > 1 ? "files" : "file"),
                               ok, &peer, list.count, list.total_bytes, hist_item, ok ? "" : err_buf);
         if (ok) {
+            if (newly_paired && ls_add_trusted_fp(&crypto, peer.fingerprint, paired_label)) {
+                peer_trusted = true;
+                char *pdone = ls_ipc_query(sock_path, "PAIR_DONE");
+                free(pdone);
+                ls_printf(LS_TR("Привязано устройство: %s\n", "Paired device: %s\n"), paired_label);
+            }
             if (peer_trusted) ls_usage_increment(&crypto, peer.fingerprint);
             char sz_str[32];
             ls_format_bytes(list.total_bytes, sz_str, sizeof(sz_str));

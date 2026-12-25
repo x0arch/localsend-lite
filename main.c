@@ -44,6 +44,9 @@ int main(int argc, char **argv) {
             }
         }
 
+        ls_abspath(opts.dest_dir, opts.dest_dir, sizeof(opts.dest_dir));
+        ls_abspath(opts.sock_path, opts.sock_path, sizeof(opts.sock_path));
+
         if (bg_flag_idx >= 0) {
             char *existing = ls_ipc_query(opts.sock_path, "STATUS");
             if (existing) {
@@ -53,23 +56,25 @@ int main(int argc, char **argv) {
                 ls_platform_cleanup();
                 return 0;
             }
-            char **spawn_argv = argv;
-            int spawn_argc = argc;
             char *rewritten[64];
-            if (is_start_cmd) {
-                spawn_argc = 0;
-                rewritten[spawn_argc++] = argv[0];
-                rewritten[spawn_argc++] = "daemon";
-                for (int i = 2; i < argc && spawn_argc < 63; i++) {
-                    if (strcmp(argv[i], "--background") == 0 || strcmp(argv[i], "-d") == 0) continue;
+            int spawn_argc = 0;
+            rewritten[spawn_argc++] = argv[0];
+            rewritten[spawn_argc++] = "daemon";
+            for (int i = 2; i < argc && spawn_argc < 62; i++) {
+                if (strcmp(argv[i], "--background") == 0 || strcmp(argv[i], "-d") == 0) continue;
+                if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+                    rewritten[spawn_argc++] = argv[i++];
+                    rewritten[spawn_argc++] = opts.dest_dir;
+                } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
+                    rewritten[spawn_argc++] = argv[i++];
+                    rewritten[spawn_argc++] = opts.sock_path;
+                } else {
                     rewritten[spawn_argc++] = argv[i];
                 }
-                rewritten[spawn_argc] = NULL;
-                spawn_argv = rewritten;
-                bg_flag_idx = -1;
             }
+            rewritten[spawn_argc] = NULL;
             int64_t pid = 0;
-            if (!ls_spawn_background_daemon(spawn_argc, spawn_argv, bg_flag_idx, &pid)) {
+            if (!ls_spawn_background_daemon(spawn_argc, rewritten, -1, &pid)) {
                 ls_eprintf("%s\n", LS_TR("send daemon: не удалось запустить фоновый процесс",
                                          "send daemon: failed to spawn background process"));
                 ls_platform_cleanup();

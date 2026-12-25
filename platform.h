@@ -22,6 +22,7 @@ typedef HANDLE ls_ipc_conn_t;
 #define LS_INVALID_IPC INVALID_HANDLE_VALUE
 typedef SRWLOCK ls_mutex_t;
 typedef CONDITION_VARIABLE ls_cond_t;
+#define LS_PATH_SEP "\\"
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -36,6 +37,7 @@ typedef int ls_ipc_conn_t;
 #define LS_INVALID_IPC (-1)
 typedef pthread_mutex_t ls_mutex_t;
 typedef pthread_cond_t ls_cond_t;
+#define LS_PATH_SEP "/"
 #endif
 
 #include <stdarg.h>
@@ -61,6 +63,7 @@ void ls_printf(const char *fmt, ...) LS_PRINTF_FMT(1, 2);
 void ls_eprintf(const char *fmt, ...) LS_PRINTF_FMT(1, 2);
 bool ls_readline(char *buf, size_t sz);
 bool ls_stdin_is_tty(void);
+bool ls_stdout_is_tty(void);
 bool ls_launched_standalone_console(void);
 
 /* ---- Portable string & time helpers ---- */
@@ -84,6 +87,8 @@ void ls_trim_heap(void);
 bool ls_get_memory_summary(int64_t pid, bool is_self, char *out, size_t out_sz);
 bool ls_detach_console_if_needed(void);
 bool ls_spawn_background_daemon(int argc, char **argv, int skip_flag_idx, int64_t *out_pid);
+bool ls_wait_pid_exit(int64_t pid, int timeout_ms);
+bool ls_handoff_to_installed_launcher(const char *installed_exe);
 
 /* ---- Autostart & self-install management (systemd / launchd / Win32 HKCU Run + PATH) ---- */
 bool ls_autostart_enable(int extra_argc, const char *const *extra_argv,
@@ -128,6 +133,8 @@ const char *ls_platform_sock_path(char *buf, size_t sz);
 const char *ls_platform_hostname(char *buf, size_t sz);
 const char *ls_platform_device_model(char *buf, size_t sz);
 bool ls_is_abs_path(const char *path);
+bool ls_abspath(const char *path, char *out, size_t out_sz);
+void ls_chdir_safe_dir(void);
 
 bool ls_mkdir_p(const char *dir, bool private_only);
 bool ls_stat_path(const char *path, bool follow_symlinks, LsFileStat *out);
