@@ -147,6 +147,10 @@ Use `--guest` when sending once to an unpaired device.
 - `LOCALSEND_LITE_CONFIG`: Override config directory (defaults to `$XDG_CONFIG_HOME/localsend-lite` or `~/.config/localsend-lite`).
 - `LOCALSEND_LITE_FLUTTER_PREFS`: Override path to the official LocalSend `shared_preferences.json` if you want to reuse its existing TLS certificate/key on initial startup.
 
+## Community
+
+Shared with the [LINUX DO](https://linux.do/) open-source community.
+
 ## License
 
 [MIT](LICENSE)
