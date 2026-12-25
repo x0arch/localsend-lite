@@ -1,19 +1,9 @@
 #include "localsend.h"
 
-#include <arpa/inet.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 typedef struct {
     char id[32];
@@ -33,19 +23,19 @@ typedef struct {
 static const char *guess_mime(const char *path) {
     const char *dot = strrchr(path, '.');
     if (!dot) return "application/octet-stream";
-    if (strcasecmp(dot, ".png") == 0) return "image/png";
-    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
-    if (strcasecmp(dot, ".webp") == 0) return "image/webp";
-    if (strcasecmp(dot, ".gif") == 0) return "image/gif";
-    if (strcasecmp(dot, ".mp4") == 0) return "video/mp4";
-    if (strcasecmp(dot, ".mov") == 0) return "video/quicktime";
-    if (strcasecmp(dot, ".mkv") == 0) return "video/x-matroska";
-    if (strcasecmp(dot, ".mp3") == 0) return "audio/mpeg";
-    if (strcasecmp(dot, ".m4a") == 0) return "audio/mp4";
-    if (strcasecmp(dot, ".pdf") == 0) return "application/pdf";
-    if (strcasecmp(dot, ".zip") == 0) return "application/zip";
-    if (strcasecmp(dot, ".ipa") == 0) return "application/octet-stream";
-    if (strcasecmp(dot, ".txt") == 0 || strcasecmp(dot, ".md") == 0) return "text/plain";
+    if (ls_strcasecmp(dot, ".png") == 0) return "image/png";
+    if (ls_strcasecmp(dot, ".jpg") == 0 || ls_strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (ls_strcasecmp(dot, ".webp") == 0) return "image/webp";
+    if (ls_strcasecmp(dot, ".gif") == 0) return "image/gif";
+    if (ls_strcasecmp(dot, ".mp4") == 0) return "video/mp4";
+    if (ls_strcasecmp(dot, ".mov") == 0) return "video/quicktime";
+    if (ls_strcasecmp(dot, ".mkv") == 0) return "video/x-matroska";
+    if (ls_strcasecmp(dot, ".mp3") == 0) return "audio/mpeg";
+    if (ls_strcasecmp(dot, ".m4a") == 0) return "audio/mp4";
+    if (ls_strcasecmp(dot, ".pdf") == 0) return "application/pdf";
+    if (ls_strcasecmp(dot, ".zip") == 0) return "application/zip";
+    if (ls_strcasecmp(dot, ".ipa") == 0) return "application/octet-stream";
+    if (ls_strcasecmp(dot, ".txt") == 0 || ls_strcasecmp(dot, ".md") == 0) return "text/plain";
     return "application/octet-stream";
 }
 
@@ -69,144 +59,44 @@ static bool txlist_add(TxList *list, const char *abs_path, const char *rel_name,
     return true;
 }
 
-static bool collect_dir_rec(TxList *list, const char *abs_dir, const char *rel_dir) {
-    DIR *d = opendir(abs_dir);
-    if (!d) return false;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        char child_abs[1024], child_rel[512];
-        snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, de->d_name);
-        snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_dir, de->d_name);
-        struct stat st;
-        if (lstat(child_abs, &st) != 0 || S_ISLNK(st.st_mode)) continue;
-        if (S_ISDIR(st.st_mode)) {
-            collect_dir_rec(list, child_abs, child_rel);
-        } else if (S_ISREG(st.st_mode)) {
-            txlist_add(list, child_abs, child_rel, (int64_t)st.st_size);
-        }
-    }
-    closedir(d);
-    return true;
+static bool tx_walk_cb(const char *abs_path, const char *rel_name, int64_t size, void *ctx) {
+    return txlist_add((TxList *)ctx, abs_path, rel_name, size);
 }
 
-static bool collect_inputs(TxList *list, int argc, char **argv, int start_idx) {
+static bool collect_inputs(TxList *list, int argc, const char *const *argv, int start_idx) {
     for (int i = start_idx; i < argc; i++) {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s", argv[i]);
-        size_t len = strlen(path);
-        while (len > 1 && path[len - 1] == '/') path[--len] = '\0';
-
-        struct stat st;
-        if (lstat(path, &st) != 0) {
-            fprintf(stderr, "send: path not found: %s\n", path);
+        if (!ls_walk_path(argv[i], tx_walk_cb, list)) {
+            ls_eprintf(LS_TR("send: не найден или недоступен путь: %s\n",
+                             "send: path not found or unreadable: %s\n"),
+                       argv[i]);
             return false;
-        }
-        const char *base = strrchr(path, '/');
-        base = (base && base[1]) ? base + 1 : path;
-        if (S_ISREG(st.st_mode)) {
-            if (!txlist_add(list, path, base, (int64_t)st.st_size)) return false;
-        } else if (S_ISDIR(st.st_mode)) {
-            if (!collect_dir_rec(list, path, base)) return false;
         }
     }
     return list->count > 0;
 }
 
-/* ---- Transient replaceable desktop notification helper ---- */
-
-static uint32_t notify_replace(uint32_t replace_id, const char *icon,
-                               const char *summary, const char *body, bool wait_id) {
-    int pfd[2] = { -1, -1 };
-    if (wait_id && pipe2(pfd, O_CLOEXEC) != 0) return replace_id;
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (wait_id) {
-            close(pfd[0]);
-            dup2(pfd[1], STDOUT_FILENO);
-            close(pfd[1]);
-        }
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (!wait_id) dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
-        char rbuf[24];
-        const char *argv[16];
-        int n = 0;
-        argv[n++] = "notify-send";
-        argv[n++] = "-a";
-        argv[n++] = "LocalSend";
-        if (icon && *icon) {
-            argv[n++] = "-i";
-            argv[n++] = icon;
-        }
-        argv[n++] = "-e";
-        argv[n++] = "-t";
-        argv[n++] = "4000";
-        if (wait_id) argv[n++] = "-p";
-        if (replace_id > 0) {
-            snprintf(rbuf, sizeof(rbuf), "%u", replace_id);
-            argv[n++] = "-r";
-            argv[n++] = rbuf;
-        }
-        argv[n++] = "--";
-        argv[n++] = summary;
-        if (body && *body) argv[n++] = body;
-        argv[n] = NULL;
-        execvp("notify-send", (char *const *)argv);
-        _exit(127);
+static void record_client_history(const LsCrypto *crypto, const char *kind, bool ok,
+                                  const PeerInfo *peer, int count, int64_t bytes,
+                                  const char *item, const char *err) {
+    LsHistoryEntry he;
+    memset(&he, 0, sizeof(he));
+    he.ts = ls_wall_sec();
+    snprintf(he.dir, sizeof(he.dir), "out");
+    snprintf(he.kind, sizeof(he.kind), "%s", kind ? kind : "file");
+    he.ok = ok;
+    if (peer) {
+        snprintf(he.peer, sizeof(he.peer), "%s", peer->alias[0] ? peer->alias : peer->ip);
+        snprintf(he.ip, sizeof(he.ip), "%s", peer->ip);
+        snprintf(he.fp, sizeof(he.fp), "%.64s", peer->fingerprint);
     }
-    if (wait_id) {
-        close(pfd[1]);
-        char buf[32] = "";
-        ssize_t r = read(pfd[0], buf, sizeof(buf) - 1);
-        close(pfd[0]);
-        if (pid > 0) waitpid(pid, NULL, 0);
-        if (r > 0) {
-            uint32_t nid = (uint32_t)strtoul(buf, NULL, 10);
-            if (nid > 0) return nid;
-        }
-    }
-    return replace_id;
+    he.count = count > 0 ? count : 1;
+    he.bytes = bytes >= 0 ? bytes : 0;
+    snprintf(he.item, sizeof(he.item), "%s", item ? item : "file");
+    if (err && *err) snprintf(he.err, sizeof(he.err), "%s", err);
+    ls_history_append(crypto, &he);
 }
 
-/* ---- Daemon Unix socket client ---- */
-
-static char *daemon_query(const char *sock_path, const char *cmd) {
-    int fd = ls_unix_connect(sock_path);
-    if (fd < 0) return NULL;
-    Conn c = { .fd = fd, .ssl = NULL };
-    char line[128];
-    snprintf(line, sizeof(line), "%s\n", cmd);
-    if (!conn_write_all(&c, line, strlen(line))) {
-        close(fd);
-        return NULL;
-    }
-    SBuf sb;
-    sbuf_init(&sb, 512);
-    char buf[1024];
-    bool read_err = false;
-    while (sb.len < 256 * 1024) {
-        ssize_t r = read(fd, buf, sizeof(buf));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            read_err = true;
-            break;
-        }
-        if (r == 0) break;
-        sbuf_append(&sb, buf, (size_t)r);
-    }
-    close(fd);
-    if (read_err || sb.oom || sb.len == 0) {
-        sbuf_free(&sb);
-        return NULL;
-    }
-    return sb.data;
-}
+/* ---- Peer discovery & verification ---- */
 
 static bool probe_peer_info(LsCrypto *crypto, const char *ip, uint16_t port,
                             bool require_trusted, PeerInfo *out, int timeout_ms) {
@@ -242,7 +132,7 @@ static bool probe_peer_info(LsCrypto *crypto, const char *ip, uint16_t port,
 
 static bool peer_matches(const PeerInfo *p, const char *to_filter) {
     if (!to_filter || !*to_filter) return true;
-    return strcasestr(p->alias, to_filter) != NULL || strcmp(p->ip, to_filter) == 0;
+    return ls_strcasestr(p->alias, to_filter) != NULL || strcmp(p->ip, to_filter) == 0;
 }
 
 static int parse_peers_json(const char *raw, PeerInfo *out, int max_peers) {
@@ -313,20 +203,17 @@ static int fast_collect_cached_peers(LsCrypto *crypto, const char *sock_path, co
     PeerInfo candidates[LS_MAX_PEERS + 1];
     int n = 0;
 
-    char *raw_peers = daemon_query(sock_path, "PEERS");
+    char *raw_peers = ls_ipc_query(sock_path, "PEERS");
     if (raw_peers) {
         n = parse_peers_json(raw_peers, candidates, LS_MAX_PEERS);
         free(raw_peers);
     }
 
-    FILE *lf = fopen(crypto->last_peer_path, "re");
-    if (lf) {
-        char buf[1024];
-        size_t r = fread(buf, 1, sizeof(buf) - 1, lf);
-        fclose(lf);
-        buf[r] = '\0';
+    char *last_raw = NULL;
+    size_t last_len = 0;
+    if (ls_read_file_small(crypto->last_peer_path, &last_raw, &last_len, 4096)) {
         PeerInfo last;
-        if (parse_peers_json(buf, &last, 1) == 1) {
+        if (parse_peers_json(last_raw, &last, 1) == 1) {
             bool dup = false;
             for (int i = 0; i < n; i++) {
                 if (strcmp(candidates[i].ip, last.ip) == 0 && candidates[i].port == last.port) {
@@ -336,15 +223,16 @@ static int fast_collect_cached_peers(LsCrypto *crypto, const char *sock_path, co
             }
             if (!dup && n < LS_MAX_PEERS + 1) candidates[n++] = last;
         }
+        free(last_raw);
     }
 
     ls_sort_peers_by_usage(crypto, candidates, n);
     int found = 0;
     for (int i = 0; i < n && found < max_out; i++) {
         if (!peer_matches(&candidates[i], to_filter)) continue;
-        int fd = ls_tcp_connect_timeout(candidates[i].ip, candidates[i].port, 180);
-        if (fd >= 0) {
-            close(fd);
+        ls_sock_t s = ls_tcp_connect_timeout(candidates[i].ip, candidates[i].port, 180);
+        if (ls_sock_valid(s)) {
+            ls_sock_close(s);
             PeerInfo verified;
             if (probe_peer_info(crypto, candidates[i].ip, candidates[i].port, true, &verified, 400)) {
                 if (peer_matches(&verified, to_filter)) {
@@ -375,51 +263,25 @@ static int scan_lan_subnet(LsCrypto *crypto, uint16_t port, const char *to_filte
 
         uint32_t next_host = 1;
         while (next_host <= host_count && (!stop_on_first || found == 0)) {
-            int fds[64];
             uint32_t ips[64];
-            struct pollfd pfds[64];
+            bool open_flags[64];
             int batch = 0;
             while (batch < 64 && next_host <= host_count) {
                 uint32_t cand = net_h + next_host++;
                 if (cand == ip_h) continue;
-                int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                if (fd < 0) continue;
-                struct sockaddr_in s4;
-                memset(&s4, 0, sizeof(s4));
-                s4.sin_family = AF_INET;
-                s4.sin_port = htons(port);
-                s4.sin_addr.s_addr = htonl(cand);
-                int rc = connect(fd, (struct sockaddr *)&s4, sizeof(s4));
-                if (rc == 0 || errno == EINPROGRESS) {
-                    fds[batch] = fd;
-                    ips[batch] = cand;
-                    pfds[batch] = (struct pollfd){ .fd = fd, .events = POLLOUT };
-                    batch++;
-                } else {
-                    close(fd);
-                }
+                ips[batch++] = cand;
             }
-            if (batch > 0) {
-                poll(pfds, (nfds_t)batch, 120);
-                for (int i = 0; i < batch; i++) {
-                    bool open_ok = false;
-                    if (pfds[i].revents & POLLOUT) {
-                        int err = 0;
-                        socklen_t elen = sizeof(err);
-                        if (getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-                            open_ok = true;
-                        }
-                    }
-                    close(fds[i]);
-                    if (open_ok && found < max_out) {
-                        struct in_addr addr = { .s_addr = htonl(ips[i]) };
-                        char ip_str[64];
-                        inet_ntop(AF_INET, &addr, ip_str, sizeof(ip_str));
-                        PeerInfo pi;
-                        if (probe_peer_info(crypto, ip_str, port, require_trusted, &pi, 400) && peer_matches(&pi, to_filter)) {
-                            out_peers[found++] = pi;
-                            if (stop_on_first) break;
-                        }
+            if (batch > 0 && ls_platform_tcp_probe_batch(ips, batch, port, 120, open_flags) > 0) {
+                for (int i = 0; i < batch && found < max_out; i++) {
+                    if (!open_flags[i]) continue;
+                    struct in_addr addr = { .s_addr = htonl(ips[i]) };
+                    char ip_str[64];
+                    inet_ntop(AF_INET, &addr, ip_str, sizeof(ip_str));
+                    PeerInfo pi;
+                    if (probe_peer_info(crypto, ip_str, port, require_trusted, &pi, 400) &&
+                        peer_matches(&pi, to_filter)) {
+                        out_peers[found++] = pi;
+                        if (stop_on_first) break;
                     }
                 }
             }
@@ -449,26 +311,30 @@ static bool parse_direct_target(const char *to, char *ip_out, size_t ip_sz, uint
 }
 
 static bool prompt_choose_peer(const LsCrypto *crypto, const PeerInfo *peers, int count, PeerInfo *out) {
-    printf("Found %d active devices (most used first):\n", count);
+    ls_printf(LS_TR("Найдено %d активных устройств (сверху чаще используемые):\n",
+                    "Found %d active devices (most used first):\n"),
+              count);
     for (int i = 0; i < count; i++) {
         int64_t cnt = ls_usage_get(crypto, peers[i].fingerprint);
         bool tr = ls_is_trusted_fp((LsCrypto *)crypto, peers[i].fingerprint);
-        const char *tag = tr ? "" : " [guest]";
+        const char *tag = tr ? "" : LS_TR(" [гость]", " [guest]");
         if (peers[i].device_model[0]) {
-            printf("  %d) %s (%s, %s:%u)%s — sent: %lld\n",
-                   i + 1, peers[i].alias, peers[i].device_model,
-                   peers[i].ip, (unsigned)peers[i].port, tag, (long long)cnt);
+            ls_printf(LS_TR("  %d) %s (%s, %s:%u)%s — отправок: %lld\n",
+                            "  %d) %s (%s, %s:%u)%s — sent: %lld\n"),
+                      i + 1, peers[i].alias, peers[i].device_model,
+                      peers[i].ip, (unsigned)peers[i].port, tag, (long long)cnt);
         } else {
-            printf("  %d) %s (%s:%u)%s — sent: %lld\n",
-                   i + 1, peers[i].alias,
-                   peers[i].ip, (unsigned)peers[i].port, tag, (long long)cnt);
+            ls_printf(LS_TR("  %d) %s (%s:%u)%s — отправок: %lld\n",
+                            "  %d) %s (%s:%u)%s — sent: %lld\n"),
+                      i + 1, peers[i].alias,
+                      peers[i].ip, (unsigned)peers[i].port, tag, (long long)cnt);
         }
     }
     while (true) {
-        printf("Select recipient [1] (q to cancel): ");
-        fflush(stdout);
+        ls_printf("%s", LS_TR("Выбери получателя [1] (q — отмена): ",
+                              "Select recipient [1] (q to cancel): "));
         char line[64];
-        if (!fgets(line, sizeof(line), stdin)) return false;
+        if (!ls_readline(line, sizeof(line))) return false;
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
                            line[len - 1] == ' ' || line[len - 1] == '\t')) {
@@ -487,8 +353,27 @@ static bool prompt_choose_peer(const LsCrypto *crypto, const PeerInfo *peers, in
             *out = peers[choice - 1];
             return true;
         }
-        printf("Enter a number from 1 to %d or q to cancel.\n", count);
+        ls_printf(LS_TR("Введи номер от 1 до %d или q для отмены.\n",
+                        "Enter a number from 1 to %d or q to cancel.\n"),
+                  count);
     }
+}
+
+static void append_client_info(const LsCrypto *crypto, uint16_t port, int announce_val, SBuf *sb) {
+    char alias[128], model[64];
+    ls_default_alias(alias, sizeof(alias));
+    ls_platform_device_model(model, sizeof(model));
+    sbuf_append_cstr(sb, "{\"alias\":");
+    json_append_escaped(sb, alias);
+    sbuf_append_cstr(sb, ",\"version\":\"" LS_PROTO_VERSION "\",\"deviceModel\":");
+    json_append_escaped(sb, model);
+    sbuf_append_cstr(sb, ",\"deviceType\":\"desktop\",\"fingerprint\":");
+    json_append_escaped(sb, crypto->fingerprint);
+    sbuf_appendf(sb, ",\"port\":%u,\"protocol\":\"https\",\"download\":false", (unsigned)port);
+    if (announce_val >= 0) {
+        sbuf_appendf(sb, ",\"announce\":%s", announce_val ? "true" : "false");
+    }
+    sbuf_append_ch(sb, '}');
 }
 
 static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const char *to_filter,
@@ -514,32 +399,24 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
         }
     }
 
-    int udp_fd = -1;
+    ls_sock_t udp_sock = LS_INVALID_SOCK;
     SBuf mcast_msg;
+    memset(&mcast_msg, 0, sizeof(mcast_msg));
     if (guest_mode) {
-        char alias[128];
-        ls_default_alias(alias, sizeof(alias));
-        udp_fd = ls_udp_open(0, false);
+        udp_sock = ls_udp_open(0, false);
         sbuf_init(&mcast_msg, 256);
-        sbuf_append_cstr(&mcast_msg, "{\"alias\":");
-        json_append_escaped(&mcast_msg, alias);
-        sbuf_append_cstr(&mcast_msg, ",\"version\":\"" LS_PROTO_VERSION
-                                      "\",\"deviceModel\":\"Linux\",\"deviceType\":\"desktop\",\"fingerprint\":");
-        json_append_escaped(&mcast_msg, crypto->fingerprint);
-        sbuf_appendf(&mcast_msg, ",\"port\":%u,\"protocol\":\"https\",\"download\":false,\"announce\":true}",
-                     (unsigned)LS_DEFAULT_PORT);
+        append_client_info(crypto, LS_DEFAULT_PORT, 1, &mcast_msg);
     }
 
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    int64_t start_ms = ls_mono_ms();
     int64_t deadline_ms = (int64_t)wait_sec * 1000;
     if (deadline_ms <= 0) deadline_ms = 500;
 
     bool announced_wait = false;
     int iter = 0;
     while (true) {
-        if (guest_mode && udp_fd >= 0 && !mcast_msg.oom) {
-            ls_udp_send_mcast(udp_fd, LS_DEFAULT_PORT, mcast_msg.data, mcast_msg.len, false);
+        if (guest_mode && ls_sock_valid(udp_sock) && !mcast_msg.oom) {
+            ls_udp_send_mcast(udp_sock, LS_DEFAULT_PORT, mcast_msg.data, mcast_msg.len, false);
         }
         if (iter == 0 || (iter % 3) == 0) {
             PeerInfo scanned[LS_MAX_PEERS];
@@ -552,7 +429,7 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
         if (found_count > 0) break;
 
         if (!guest_mode) {
-            char *raw = daemon_query(sock_path, "PEERS");
+            char *raw = ls_ipc_query(sock_path, "PEERS");
             if (raw) {
                 PeerInfo list[LS_MAX_PEERS];
                 int n = parse_peers_json(raw, list, LS_MAX_PEERS);
@@ -572,30 +449,35 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
         if (!announced_wait) {
             announced_wait = true;
             if (use_notify && wait_sec > 1) {
-                *notify_id = notify_replace(*notify_id, "phone-symbolic",
-                                            "Waiting for device...",
-                                            "Open LocalSend on the target device", true);
+                *notify_id = ls_notify_status(*notify_id, "phone-symbolic",
+                                              LS_TR("Ожидание устройства…", "Waiting for device..."),
+                                              LS_TR("Открой LocalSend на устройстве",
+                                                    "Open LocalSend on the target device"),
+                                              true);
             } else if (!use_notify && wait_sec > 1) {
-                fprintf(stderr, "Waiting for %s device (up to %d s)...\n",
-                        guest_mode ? "guest" : "trusted", wait_sec);
+                if (ls_is_ru()) {
+                    ls_eprintf("Ожидание %sустройства (до %d с)...\n",
+                               guest_mode ? "гостевого " : "доверенного ", wait_sec);
+                } else {
+                    ls_eprintf("Waiting for %s device (up to %d s)...\n",
+                               guest_mode ? "guest" : "trusted", wait_sec);
+                }
             }
         }
 
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (elapsed >= deadline_ms) break;
-        usleep(250000);
+        if (ls_mono_ms() - start_ms >= deadline_ms) break;
+        ls_sleep_ms(250);
         iter++;
     }
 
     if (guest_mode) {
         sbuf_free(&mcast_msg);
-        if (udp_fd >= 0) close(udp_fd);
+        if (ls_sock_valid(udp_sock)) ls_sock_close(udp_sock);
     }
 
     if (found_count == 0) return false;
     ls_sort_peers_by_usage(crypto, found, found_count);
-    if (found_count == 1 || !isatty(STDIN_FILENO)) {
+    if (found_count == 1 || !ls_stdin_is_tty()) {
         *out = found[0];
         return true;
     }
@@ -608,23 +490,12 @@ static bool resolve_target_peer(LsCrypto *crypto, const char *sock_path, const c
 
 /* ---- Send implementations ---- */
 
-static void append_client_info(const LsCrypto *crypto, uint16_t port, SBuf *sb) {
-    char alias[128];
-    ls_default_alias(alias, sizeof(alias));
-    sbuf_append_cstr(sb, "{\"alias\":");
-    json_append_escaped(sb, alias);
-    sbuf_append_cstr(sb, ",\"version\":\"" LS_PROTO_VERSION
-                         "\",\"deviceModel\":\"Linux\",\"deviceType\":\"desktop\",\"fingerprint\":");
-    json_append_escaped(sb, crypto->fingerprint);
-    sbuf_appendf(sb, ",\"port\":%u,\"protocol\":\"https\",\"download\":false}", (unsigned)port);
-}
-
 static bool send_text_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool require_trusted,
                               const char *text, char *err_buf, size_t err_sz) {
     SBuf sb;
     sbuf_init(&sb, 512 + strlen(text));
     sbuf_append_cstr(&sb, "{\"info\":");
-    append_client_info(crypto, LS_DEFAULT_PORT, &sb);
+    append_client_info(crypto, LS_DEFAULT_PORT, -1, &sb);
     sbuf_append_cstr(&sb, ",\"files\":{\"msg\":{\"id\":\"msg\",\"fileName\":\"message.txt\",\"size\":");
     sbuf_appendf(&sb, "%zu", strlen(text));
     sbuf_append_cstr(&sb, ",\"fileType\":\"text/plain\",\"sha256\":null,\"preview\":");
@@ -636,13 +507,16 @@ static bool send_text_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requi
                                           "/api/localsend/v2/prepare-upload", sb.data, 120000, &resp);
     sbuf_free(&sb);
     if (!ok) {
-        snprintf(err_buf, err_sz, "no response from %s", peer->alias);
+        snprintf(err_buf, err_sz, LS_TR("нет ответа от %s", "no response from %s"), peer->alias);
         return false;
     }
     bool accepted = (resp.status_code == 204 || resp.status_code == 200);
     if (!accepted) {
-        if (resp.status_code == 403) snprintf(err_buf, err_sz, "rejected by %s", peer->alias);
-        else snprintf(err_buf, err_sz, "HTTP %d", resp.status_code);
+        if (resp.status_code == 403) {
+            snprintf(err_buf, err_sz, LS_TR("отклонено на %s", "rejected by %s"), peer->alias);
+        } else {
+            snprintf(err_buf, err_sz, "HTTP %d", resp.status_code);
+        }
     }
     http_client_resp_free(&resp);
     return accepted;
@@ -669,14 +543,16 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
         char body[256];
         char sz_str[32];
         ls_format_bytes(list->total_bytes, sz_str, sizeof(sz_str));
-        snprintf(body, sizeof(body), "Waiting for acceptance on %s (%s)...", peer->alias, sz_str);
-        *notify_id = notify_replace(*notify_id, "send-to-symbolic", "LocalSend", body, true);
+        snprintf(body, sizeof(body),
+                 LS_TR("Ожидание подтверждения на %s (%s)…", "Waiting for acceptance on %s (%s)..."),
+                 peer->alias, sz_str);
+        *notify_id = ls_notify_status(*notify_id, "send-to-symbolic", "LocalSend", body, true);
     }
 
     SBuf req;
     sbuf_init(&req, 512 + (size_t)list->count * 160);
     sbuf_append_cstr(&req, "{\"info\":");
-    append_client_info(crypto, LS_DEFAULT_PORT, &req);
+    append_client_info(crypto, LS_DEFAULT_PORT, -1, &req);
     sbuf_append_cstr(&req, ",\"files\":{");
     for (int i = 0; i < list->count; i++) {
         const TxFile *f = &list->items[i];
@@ -697,12 +573,15 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
                                            "/api/localsend/v2/prepare-upload", req.data, 120000, &resp);
     sbuf_free(&req);
     if (!ok) {
-        snprintf(err_buf, err_sz, "no response from %s", peer->alias);
+        snprintf(err_buf, err_sz, LS_TR("нет ответа от %s", "no response from %s"), peer->alias);
         return false;
     }
     if (resp.status_code != 200 || !resp.body) {
-        if (resp.status_code == 403) snprintf(err_buf, err_sz, "rejected by %s", peer->alias);
-        else snprintf(err_buf, err_sz, "HTTP %d", resp.status_code);
+        if (resp.status_code == 403) {
+            snprintf(err_buf, err_sz, LS_TR("отклонено на %s", "rejected by %s"), peer->alias);
+        } else {
+            snprintf(err_buf, err_sz, "HTTP %d", resp.status_code);
+        }
         http_client_resp_free(&resp);
         return false;
     }
@@ -711,7 +590,8 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
     http_client_resp_free(&resp);
     if (!doc || !doc->root || doc->root->type != J_OBJECT) {
         json_free(doc);
-        snprintf(err_buf, err_sz, "invalid prepare-upload response");
+        snprintf(err_buf, err_sz, "%s",
+                 LS_TR("некорректный ответ prepare-upload", "invalid prepare-upload response"));
         return false;
     }
 
@@ -719,14 +599,16 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
     const JVal *tokens = jobj_get(doc->root, "files");
     if (!sid || !*sid || !tokens || tokens->type != J_OBJECT) {
         json_free(doc);
-        snprintf(err_buf, err_sz, "empty sessionId");
+        snprintf(err_buf, err_sz, "%s", LS_TR("пустой sessionId", "empty sessionId"));
         return false;
     }
 
     if (use_notify) {
         char body[256];
-        snprintf(body, sizeof(body), "Sending %d files to %s...", list->count, peer->alias);
-        *notify_id = notify_replace(*notify_id, "send-to-symbolic", "LocalSend", body, true);
+        snprintf(body, sizeof(body),
+                 LS_TR("Отправка %d шт. на %s…", "Sending %d files to %s..."),
+                 list->count, peer->alias);
+        *notify_id = ls_notify_status(*notify_id, "send-to-symbolic", "LocalSend", body, true);
     }
 
     bool all_ok = true;
@@ -735,9 +617,11 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
         const char *tok = jstr(jobj_get(tokens, f->id));
         if (!tok || !*tok) continue;
 
-        int fd = open(f->abs_path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            snprintf(err_buf, err_sz, "failed to open %.200s", f->rel_name);
+        ls_file_t file = ls_open_read_seq(f->abs_path);
+        if (!ls_file_valid(file)) {
+            snprintf(err_buf, err_sz,
+                     LS_TR("не удалось открыть %.200s", "failed to open %.200s"),
+                     f->rel_name);
             all_ok = false;
             break;
         }
@@ -750,10 +634,10 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
         sbuf_append_cstr(&qsb, "&token=");
         url_append_encoded(&qsb, tok);
         int status = 0;
-        bool uok = !qsb.oom && http_client_upload_fd(crypto, require_trusted, peer->ip, peer->port,
-                                                     qsb.data, fd, f->size, 30000, &status, err_buf, err_sz);
+        bool uok = !qsb.oom && http_client_upload_file(crypto, require_trusted, peer->ip, peer->port,
+                                                       qsb.data, file, f->size, 30000, &status, err_buf, err_sz);
         sbuf_free(&qsb);
-        close(fd);
+        ls_file_close(file);
         if (!uok) {
             all_ok = false;
             break;
@@ -776,79 +660,48 @@ static bool send_files_to_peer(LsCrypto *crypto, const PeerInfo *peer, bool requ
     return all_ok;
 }
 
-/* ---- Clipboard helper ---- */
-
-static char *run_capture_stdout(char *const argv[], size_t *out_len) {
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) return NULL;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[1]);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(pfd[1]);
-    SBuf sb;
-    sbuf_init(&sb, 1024);
-    char buf[4096];
-    while (sb.len < 32 * 1024 * 1024) {
-        ssize_t r = read(pfd[0], buf, sizeof(buf));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        sbuf_append(&sb, buf, (size_t)r);
-    }
-    close(pfd[0]);
-    int st = 0;
-    if (pid > 0) waitpid(pid, &st, 0);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || sb.oom) {
-        sbuf_free(&sb);
-        return NULL;
-    }
-    if (out_len) *out_len = sb.len;
-    return sb.data;
-}
-
-static void url_decode_str(char *s) {
-    char *d = s;
-    for (char *p = s; *p; p++) {
-        if (p[0] == '%' && p[1] && p[2]) {
-            char h[3] = { p[1], p[2], '\0' };
-            *d++ = (char)strtol(h, NULL, 16);
-            p += 2;
-        } else {
-            *d++ = *p;
-        }
-    }
-    *d = '\0';
-}
+/* ---- Subcommands ---- */
 
 static int cmd_status(LsCrypto *crypto, const char *sock_path) {
-    char *raw = daemon_query(sock_path, "STATUS");
+    int h_sent = 0, h_recv = 0, h_fail = 0;
+    ls_history_stats(crypto, &h_sent, &h_recv, &h_fail);
+    bool auto_en = false;
+    char auto_detail[512] = "";
+    ls_autostart_status(&auto_en, auto_detail, sizeof(auto_detail));
+
+    char fail_buf[48] = "";
+    if (h_fail > 0) {
+        snprintf(fail_buf, sizeof(fail_buf), LS_TR(" · ошибок: %d", " · failed: %d"), h_fail);
+    }
+
+    char *raw = ls_ipc_query(sock_path, "STATUS");
     if (!raw) {
-        printf("localsend-lite daemon is not running (%s)\n", sock_path);
-        printf("Fingerprint: %s · trusted devices: %d\n", crypto->fingerprint, crypto->trusted_count);
+        ls_printf(LS_TR("Демон localsend-lite не запущен (%s)\n",
+                        "localsend-lite daemon is not running (%s)\n"),
+                  sock_path);
+        ls_printf(LS_TR("Отпечаток: %s · доверенных устройств: %d\n",
+                        "Fingerprint: %s · trusted devices: %d\n"),
+                  crypto->fingerprint, crypto->trusted_count);
+        ls_printf(LS_TR("Автозапуск: %s · история: отправлено %d · принято %d%s\n",
+                        "Autostart: %s · history: sent %d · received %d%s\n"),
+                  auto_en ? LS_TR("включён", "enabled") : LS_TR("выключен", "disabled"),
+                  h_sent, h_recv, fail_buf);
         return 1;
     }
     JDoc *doc = json_parse(raw, strlen(raw));
     free(raw);
     if (!doc || !doc->root) {
         json_free(doc);
-        fprintf(stderr, "send: invalid STATUS response\n");
+        ls_eprintf("%s\n", LS_TR("send: некорректный ответ STATUS", "send: invalid STATUS response"));
         return 1;
     }
     int64_t pid = jint(jobj_get(doc->root, "pid"), 0);
     const char *alias = jstr(jobj_get(doc->root, "alias"));
+    const char *model = jstr(jobj_get(doc->root, "model"));
     int64_t port = jint(jobj_get(doc->root, "port"), LS_DEFAULT_PORT);
     const char *dir = jstr(jobj_get(doc->root, "dir"));
     const char *fp = jstr(jobj_get(doc->root, "fingerprint"));
+    const char *mem_from_daemon = jstr(jobj_get(doc->root, "memory"));
     int64_t peers = jint(jobj_get(doc->root, "peers"), 0);
     int64_t trusted = jint(jobj_get(doc->root, "trusted"), crypto->trusted_count);
     bool pairing = jbool(jobj_get(doc->root, "pairing"), false);
@@ -856,40 +709,32 @@ static int cmd_status(LsCrypto *crypto, const char *sock_path) {
     char def_alias[128];
     ls_default_alias(def_alias, sizeof(def_alias));
 
-    printf("Status: active (PID %lld) · mode: stealth mTLS%s%s\n",
-           (long long)pid,
-           pairing ? " [PAIRING]" : "",
-           guest ? " [GUEST]" : "");
-    printf("Device: %s · port %lld · trusted: %lld · active peers: %lld\n",
-           (alias && *alias) ? alias : def_alias, (long long)port, (long long)trusted, (long long)peers);
-    printf("Receive dir: %s\n", dir ? dir : "-");
-    printf("Fingerprint: %s\n", fp ? fp : crypto->fingerprint);
+    ls_printf(LS_TR("Статус: активен (PID %lld) · режим: stealth mTLS%s%s\n",
+                    "Status: active (PID %lld) · mode: stealth mTLS%s%s\n"),
+              (long long)pid,
+              pairing ? LS_TR(" [ОЖИДАНИЕ ПРИВЯЗКИ]", " [PAIRING]") : "",
+              guest ? LS_TR(" [ГОСТЕВОЙ ДОСТУП]", " [GUEST]") : "");
+    ls_printf(LS_TR("Устройство: %s (%s) · порт %lld · доверенных: %lld · активных пиров: %lld\n",
+                    "Device: %s (%s) · port %lld · trusted: %lld · active peers: %lld\n"),
+              (alias && *alias) ? alias : def_alias,
+              (model && *model) ? model : "Desktop",
+              (long long)port, (long long)trusted, (long long)peers);
+    ls_printf(LS_TR("Папка приёма: %s\n", "Receive dir: %s\n"), dir ? dir : "-");
+    ls_printf(LS_TR("Отпечаток: %s\n", "Fingerprint: %s\n"), fp ? fp : crypto->fingerprint);
+    ls_printf(LS_TR("Автозапуск: %s · история: отправлено %d · принято %d%s\n",
+                    "Autostart: %s · history: sent %d · received %d%s\n"),
+              auto_en ? LS_TR("включён", "enabled") : LS_TR("выключен", "disabled"),
+              h_sent, h_recv, fail_buf);
 
-    if (pid > 0) {
-        char spath[128];
-        snprintf(spath, sizeof(spath), "/proc/%lld/smaps_rollup", (long long)pid);
-        FILE *f = fopen(spath, "re");
-        if (f) {
-            char line[256], pss[64] = "", pdirty[64] = "", panon[64] = "";
-            while (fgets(line, sizeof(line), f)) {
-                char *v = NULL;
-                char *dst = NULL;
-                if (strncmp(line, "Pss:", 4) == 0) { v = line + 4; dst = pss; }
-                else if (strncmp(line, "Pss_Anon:", 9) == 0) { v = line + 9; dst = panon; }
-                else if (strncmp(line, "Private_Dirty:", 14) == 0) { v = line + 14; dst = pdirty; }
-                if (v && dst) {
-                    while (*v == ' ') v++;
-                    snprintf(dst, 64, "%.63s", v);
-                    dst[strcspn(dst, "\n")] = '\0';
-                }
-            }
-            fclose(f);
-            if (*pss || *pdirty) {
-                printf("Daemon memory: Private_Dirty %s · Pss_Anon %s · PSS %s\n",
-                       *pdirty ? pdirty : "-", *panon ? panon : "-", *pss ? pss : "-");
-            }
-        }
+    char mem_local[128] = "";
+    const char *mem_show = (mem_from_daemon && *mem_from_daemon) ? mem_from_daemon : NULL;
+    if (!mem_show && pid > 0 && ls_get_memory_summary(pid, false, mem_local, sizeof(mem_local))) {
+        mem_show = mem_local;
     }
+    if (mem_show && *mem_show) {
+        ls_printf(LS_TR("ОЗУ демона: %s\n", "Daemon memory: %s\n"), mem_show);
+    }
+
     json_free(doc);
     return 0;
 }
@@ -898,7 +743,7 @@ static int cmd_peers(LsCrypto *crypto, const char *sock_path) {
     PeerInfo list[LS_MAX_PEERS];
     int count = 0;
 
-    char *raw = daemon_query(sock_path, "PEERS");
+    char *raw = ls_ipc_query(sock_path, "PEERS");
     if (raw) {
         count = parse_peers_json(raw, list, LS_MAX_PEERS);
         free(raw);
@@ -918,18 +763,20 @@ static int cmd_peers(LsCrypto *crypto, const char *sock_path) {
     }
 
     if (count == 0) {
-        printf("No trusted devices responding on the network.\n");
+        ls_printf("%s\n", LS_TR("Доверенные устройства в сети сейчас не отвечают.",
+                                "No trusted devices responding on the network."));
         return 0;
     }
     ls_sort_peers_by_usage(crypto, list, count);
     for (int i = 0; i < count; i++) {
         const PeerInfo *p = &list[i];
         int64_t cnt = ls_usage_get(crypto, p->fingerprint);
-        printf("%d) %s\t%s:%u\tmTLS\t%s\t%s\tsent: %lld\n",
-               i + 1, p->alias, p->ip, (unsigned)p->port,
-               p->device_type[0] ? p->device_type : "-",
-               p->device_model[0] ? p->device_model : "-",
-               (long long)cnt);
+        ls_printf(LS_TR("%d) %s\t%s:%u\tmTLS\t%s\t%s\tотправок: %lld\n",
+                        "%d) %s\t%s:%u\tmTLS\t%s\t%s\tsent: %lld\n"),
+                  i + 1, p->alias, p->ip, (unsigned)p->port,
+                  p->device_type[0] ? p->device_type : "-",
+                  p->device_model[0] ? p->device_model : "-",
+                  (long long)cnt);
     }
     return 0;
 }
@@ -937,36 +784,57 @@ static int cmd_peers(LsCrypto *crypto, const char *sock_path) {
 static int cmd_trust(LsCrypto *crypto) {
     ls_trust_reload(crypto);
     if (crypto->trusted_count == 0) {
-        printf("Trusted devices list is empty (%s). Run `send pair` to pair a device.\n",
-               crypto->trusted_path);
+        ls_printf(LS_TR("Список доверенных устройств пуст (%s). Выполни `send pair` для привязки.\n",
+                        "Trusted devices list is empty (%s). Run `send pair` to pair a device.\n"),
+                  crypto->trusted_path);
         return 0;
     }
-    printf("Trusted devices (%s):\n", crypto->trusted_path);
+    ls_printf(LS_TR("Доверенные устройства (%s):\n", "Trusted devices (%s):\n"), crypto->trusted_path);
     for (int i = 0; i < crypto->trusted_count; i++) {
         int64_t cnt = ls_usage_get(crypto, crypto->trusted[i].fp);
-        printf("  %s  %s  (sent: %lld)\n", crypto->trusted[i].fp,
-               crypto->trusted[i].label[0] ? crypto->trusted[i].label : "-",
-               (long long)cnt);
+        ls_printf(LS_TR("  %s  %s  (отправок: %lld)\n",
+                        "  %s  %s  (sent: %lld)\n"),
+                  crypto->trusted[i].fp,
+                  crypto->trusted[i].label[0] ? crypto->trusted[i].label : "-",
+                  (long long)cnt);
     }
     return 0;
 }
 
+static void resolve_daemon_alias(const char *sock_path, char *out, size_t out_sz) {
+    ls_default_alias(out, out_sz);
+    char *sraw = ls_ipc_query(sock_path, "STATUS");
+    if (!sraw) return;
+    JDoc *doc = json_parse(sraw, strlen(sraw));
+    free(sraw);
+    if (doc && doc->root) {
+        const char *a = jstr(jobj_get(doc->root, "alias"));
+        if (a && *a) snprintf(out, out_sz, "%s", a);
+    }
+    json_free(doc);
+}
+
 static int cmd_pair(const char *sock_path) {
-    char *resp = daemon_query(sock_path, "PAIR");
+    char *resp = ls_ipc_query(sock_path, "PAIR");
     if (!resp) {
-        fprintf(stderr, "send: localsend-lite daemon is not running\n");
+        ls_eprintf("%s\n", LS_TR("send: демон localsend-lite не запущен",
+                                 "send: localsend-lite daemon is not running"));
         return 1;
     }
     bool ok = (strncmp(resp, "OK", 2) == 0);
     free(resp);
     if (!ok) {
-        fprintf(stderr, "send: failed to enable pairing mode\n");
+        ls_eprintf("%s\n", LS_TR("send: не удалось включить режим привязки",
+                                 "send: failed to enable pairing mode"));
         return 1;
     }
     char def_alias[128];
-    ls_default_alias(def_alias, sizeof(def_alias));
-    printf("Pairing window open for 3 minutes.\n"
-           "Open LocalSend on the new device or send any file to \"%s\".\n", def_alias);
+    resolve_daemon_alias(sock_path, def_alias, sizeof(def_alias));
+    ls_printf(LS_TR("Привязка включена на 3 минуты.\n"
+                    "Откройте LocalSend на новом устройстве или отправьте любой файл на \"%s\".\n",
+                    "Pairing window open for 3 minutes.\n"
+                    "Open LocalSend on the new device or send any file to \"%s\".\n"),
+              def_alias);
     return 0;
 }
 
@@ -976,7 +844,8 @@ static int cmd_guest(const char *sock_path, const char *arg) {
         char *endp = NULL;
         long minutes = strtol(arg, &endp, 10);
         if (endp == arg || *endp != '\0' || minutes < 1) {
-            fprintf(stderr, "send guest: specify minutes (1..15) or omit to toggle\n");
+            ls_eprintf("%s\n", LS_TR("send guest: укажи число минут (1..15) или вызови без аргументов для вкл/выкл",
+                                     "send guest: specify minutes (1..15) or omit to toggle"));
             return 2;
         }
         if (minutes > 15) minutes = 15;
@@ -985,9 +854,10 @@ static int cmd_guest(const char *sock_path, const char *arg) {
         snprintf(cmd, sizeof(cmd), "GUEST");
     }
 
-    char *resp = daemon_query(sock_path, cmd);
+    char *resp = ls_ipc_query(sock_path, cmd);
     if (!resp) {
-        fprintf(stderr, "send: localsend-lite daemon is not running\n");
+        ls_eprintf("%s\n", LS_TR("send: демон localsend-lite не запущен",
+                                 "send: localsend-lite daemon is not running"));
         return 1;
     }
     bool is_off = (strncmp(resp, "OFF", 3) == 0);
@@ -996,17 +866,20 @@ static int cmd_guest(const char *sock_path, const char *arg) {
     if (is_on && resp[2] == ' ') sec = strtol(resp + 3, NULL, 10);
     free(resp);
     if (!is_off && !is_on) {
-        fprintf(stderr, "send: failed to toggle guest mode\n");
+        ls_eprintf("%s\n", LS_TR("send: не удалось переключить гостевой режим",
+                                 "send: failed to toggle guest mode"));
         return 1;
     }
     if (is_off) {
-        printf("Guest mode disabled.\n");
+        ls_printf("%s\n", LS_TR("Гостевой режим выключен.", "Guest mode disabled."));
     } else {
         char def_alias[128];
-        ls_default_alias(def_alias, sizeof(def_alias));
-        printf("Guest mode open for %ld min (without adding to trusted.conf).\n"
-               "Visible on the network as \"%s\"; guest text is saved to a file.\n",
-               sec / 60, def_alias);
+        resolve_daemon_alias(sock_path, def_alias, sizeof(def_alias));
+        ls_printf(LS_TR("Гостевой режим включён на %ld мин без добавления в trusted.conf.\n"
+                        "Имя в сети \"%s\". Текст от гостей сохраняется в файл.\n",
+                        "Guest mode enabled for %ld min without modifying trusted.conf.\n"
+                        "Visible as \"%s\". Guest text messages are saved to a file.\n"),
+                  sec / 60, def_alias);
     }
     return 0;
 }
@@ -1014,37 +887,324 @@ static int cmd_guest(const char *sock_path, const char *arg) {
 static int cmd_untrust(LsCrypto *crypto, const char *sock_path, const char *query) {
     int removed = ls_remove_trusted(crypto, query);
     if (removed == 0) {
-        printf("No matches for \"%s\" in trusted devices.\n", query);
+        ls_printf(LS_TR("Совпадений для «%s» в доверенных не найдено.\n",
+                        "No trusted devices matching \"%s\".\n"),
+                  query);
         return 1;
     }
-    char *resp = daemon_query(sock_path, "RELOAD");
+    char *resp = ls_ipc_query(sock_path, "RELOAD");
     free(resp);
-    printf("Removed from trusted: %d\n", removed);
+    ls_printf(LS_TR("Удалено из доверенных: %d\n", "Removed from trusted list: %d\n"), removed);
     return 0;
 }
 
+static int cmd_stop(const char *sock_path) {
+    char *resp = ls_ipc_query(sock_path, "STOP");
+    if (!resp) {
+        ls_printf("%s\n", LS_TR("Демон localsend-lite уже остановлен.",
+                                "localsend-lite daemon is not running."));
+        return 0;
+    }
+    bool ok = (strncmp(resp, "OK", 2) == 0);
+    free(resp);
+    if (!ok) {
+        ls_eprintf("%s\n", LS_TR("send: не удалось остановить демон",
+                                 "send: failed to stop daemon"));
+        return 1;
+    }
+    ls_printf("%s\n", LS_TR("Демон localsend-lite остановлен.",
+                            "localsend-lite daemon stopped."));
+    return 0;
+}
+
+static int cmd_history(LsCrypto *crypto, int argc, char **argv) {
+    int limit = 20;
+    bool only_sent = false;
+    bool only_recv = false;
+    bool only_fail = false;
+    bool as_json = false;
+    bool do_clear = false;
+
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "clear") == 0 || strcmp(a, "--clear") == 0) {
+            do_clear = true;
+        } else if (strcmp(a, "all") == 0 || strcmp(a, "--all") == 0) {
+            limit = 0;
+        } else if (strcmp(a, "--sent") == 0 || strcmp(a, "--out") == 0) {
+            only_sent = true;
+        } else if (strcmp(a, "--received") == 0 || strcmp(a, "--in") == 0) {
+            only_recv = true;
+        } else if (strcmp(a, "--failed") == 0) {
+            only_fail = true;
+        } else if (strcmp(a, "--json") == 0) {
+            as_json = true;
+        } else if ((strcmp(a, "-n") == 0 || strcmp(a, "--limit") == 0) && i + 1 < argc) {
+            limit = atoi(argv[++i]);
+        } else if (a[0] >= '0' && a[0] <= '9') {
+            limit = atoi(a);
+        }
+    }
+
+    if (do_clear) {
+        if (!ls_history_clear(crypto)) {
+            ls_eprintf("%s\n", LS_TR("send: не удалось очистить историю", "send: failed to clear history"));
+            return 1;
+        }
+        ls_printf("%s\n", LS_TR("История отправок и приёмов очищена.",
+                                "Transfer history cleared."));
+        return 0;
+    }
+
+    LsHistoryEntry *items = NULL;
+    int total = ls_history_load(crypto, &items);
+
+    /* Filter matching entries */
+    int *matched = total > 0 ? malloc((size_t)total * sizeof(int)) : NULL;
+    int mcnt = 0;
+    for (int i = 0; i < total && matched; i++) {
+        bool is_in = (strcmp(items[i].dir, "in") == 0);
+        if (only_sent && is_in) continue;
+        if (only_recv && !is_in) continue;
+        if (only_fail && items[i].ok) continue;
+        matched[mcnt++] = i;
+    }
+
+    int start = (limit > 0 && mcnt > limit) ? (mcnt - limit) : 0;
+
+    if (as_json) {
+        SBuf sb;
+        sbuf_init(&sb, 512);
+        sbuf_append_ch(&sb, '[');
+        for (int k = start; k < mcnt; k++) {
+            if (k > start) sbuf_append_ch(&sb, ',');
+            ls_history_entry_to_json(&items[matched[k]], &sb);
+        }
+        sbuf_append_cstr(&sb, "]\n");
+        if (!sb.oom) ls_printf("%s", sb.data);
+        sbuf_free(&sb);
+        free(matched);
+        free(items);
+        return 0;
+    }
+
+    if (mcnt == 0) {
+        ls_printf(LS_TR("История передач пуста (%s).\n",
+                        "Transfer history is empty (%s).\n"),
+                  crypto->history_path);
+        free(matched);
+        free(items);
+        return 0;
+    }
+
+    ls_printf(LS_TR("История передач (%d из %d, %s):\n",
+                    "Transfer history (%d of %d, %s):\n"),
+              mcnt - start, mcnt, crypto->history_path);
+
+    for (int k = start; k < mcnt; k++) {
+        const LsHistoryEntry *e = &items[matched[k]];
+        char ts_str[80] = "-";
+        if (e->ts > 0) {
+            struct tm tm_loc;
+            if (ls_localtime((time_t)e->ts, &tm_loc)) {
+                snprintf(ts_str, sizeof(ts_str), "%04d-%02d-%02d %02d:%02d",
+                         tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+                         tm_loc.tm_hour, tm_loc.tm_min);
+            }
+        }
+        bool is_in = (strcmp(e->dir, "in") == 0);
+        const char *dir_lbl = is_in
+            ? LS_TR("<- ПРИЁМ", "<- RECV ")
+            : LS_TR("-> ОТПР ", "-> SENT ");
+        const char *st_lbl = e->ok ? "OK " : "ERR";
+
+        char sz_str[32];
+        ls_format_bytes(e->bytes, sz_str, sizeof(sz_str));
+
+        const char *disp_item = e->item;
+        if (strcmp(e->item, "[text]") == 0) {
+            disp_item = (strcmp(e->kind, "clip") == 0)
+                ? LS_TR("[буфер обмена]", "[clipboard]")
+                : LS_TR("[текст]", "[text]");
+        }
+
+        char peer_str[196];
+        if (e->ip[0] && strcmp(e->peer, e->ip) != 0) {
+            snprintf(peer_str, sizeof(peer_str), "%s (%s)", e->peer, e->ip);
+        } else {
+            snprintf(peer_str, sizeof(peer_str), "%s", e->peer[0] ? e->peer : "-");
+        }
+
+        if (e->ok) {
+            ls_printf(" %s %s %s %-20s %s (%s)\n",
+                      ts_str, dir_lbl, st_lbl, peer_str, disp_item, sz_str);
+        } else {
+            ls_printf(" %s %s %s %-20s %s (%s) [%s]\n",
+                      ts_str, dir_lbl, st_lbl, peer_str, disp_item, sz_str,
+                      e->err[0] ? e->err : "failed");
+        }
+    }
+
+    free(matched);
+    free(items);
+    return 0;
+}
+
+static int cmd_autostart(int argc, char **argv) {
+    const char *sub = (argc >= 3 && argv[2][0] != '-') ? argv[2] : "status";
+    const char *extra_argv[16];
+    int extra_argc = 0;
+    bool no_start = false;
+
+    for (int i = (argc >= 3 && argv[2][0] != '-') ? 3 : 2; i < argc; i++) {
+        if (strcmp(argv[i], "--no-start") == 0) {
+            no_start = true;
+            continue;
+        }
+        if ((strcmp(argv[i], "--dir") == 0 || strcmp(argv[i], "--port") == 0 ||
+             strcmp(argv[i], "--alias") == 0) && i + 1 < argc) {
+            if (extra_argc + 2 <= 16) {
+                extra_argv[extra_argc++] = argv[i];
+                extra_argv[extra_argc++] = argv[i + 1];
+            }
+            i++;
+        } else {
+            ls_eprintf(LS_TR("send autostart: неизвестный или неполный флаг %s\n",
+                             "send autostart: unknown or incomplete flag %s\n"),
+                       argv[i]);
+            return 2;
+        }
+    }
+
+    char detail[640] = "";
+    if (strcmp(sub, "on") == 0 || strcmp(sub, "enable") == 0) {
+        if (!ls_autostart_enable(extra_argc, extra_argv, detail, sizeof(detail))) {
+            ls_eprintf(LS_TR("send: не удалось включить автозапуск (%s)\n",
+                             "send: failed to enable autostart (%s)\n"),
+                       detail[0] ? detail : "error");
+            return 1;
+        }
+        ls_printf(LS_TR("Автозапуск включён: %s\n", "Autostart enabled: %s\n"), detail);
+#ifdef _WIN32
+        if (!no_start) {
+            char sock_path[512];
+            ls_default_sock_path(sock_path, sizeof(sock_path));
+            char *alive = ls_ipc_query(sock_path, "STATUS");
+            if (alive) {
+                free(alive);
+            } else {
+                char *bg_argv[24];
+                int bg_argc = 0;
+                bg_argv[bg_argc++] = argv[0];
+                bg_argv[bg_argc++] = "daemon";
+                int skip_idx = bg_argc;
+                bg_argv[bg_argc++] = "--background";
+                for (int k = 0; k < extra_argc && bg_argc < 23; k++) {
+                    bg_argv[bg_argc++] = (char *)extra_argv[k];
+                }
+                bg_argv[bg_argc] = NULL;
+                int64_t bg_pid = 0;
+                if (ls_spawn_background_daemon(bg_argc, bg_argv, skip_idx, &bg_pid)) {
+                    ls_printf(LS_TR("Фоновый приёмник запущен (PID %lld).\n",
+                                    "Background receiver started (PID %lld).\n"),
+                              (long long)bg_pid);
+                }
+            }
+        }
+#else
+        (void)no_start;
+#endif
+        return 0;
+    }
+
+    if (strcmp(sub, "off") == 0 || strcmp(sub, "disable") == 0) {
+        if (!ls_autostart_disable(detail, sizeof(detail))) {
+            ls_eprintf(LS_TR("send: не удалось выключить автозапуск (%s)\n",
+                             "send: failed to disable autostart (%s)\n"),
+                       detail[0] ? detail : "error");
+            return 1;
+        }
+        ls_printf(LS_TR("Автозапуск выключен: %s\n", "Autostart disabled: %s\n"), detail);
+        return 0;
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        bool en = false;
+        ls_autostart_status(&en, detail, sizeof(detail));
+        ls_printf(LS_TR("Автозапуск: %s (%s)\n", "Autostart: %s (%s)\n"),
+                  en ? LS_TR("включён", "enabled") : LS_TR("выключен", "disabled"),
+                  detail);
+        return 0;
+    }
+
+    ls_eprintf("%s\n", LS_TR("Использование: send autostart [on|off|status] [--dir DIR] [--port N] [--alias NAME]",
+                             "Usage: send autostart [on|off|status] [--dir DIR] [--port N] [--alias NAME]"));
+    return 2;
+}
+
 static void print_usage(void) {
-    printf("Usage:\n"
-           "  send <path...> [--to <alias|ip>] [--wait <sec>] [--guest] [--notify]\n"
-           "  send -t 'text' [--to <alias|ip>] [--wait <sec>] [--guest] [--notify]\n"
-           "  send -c             send clipboard contents\n"
-           "  send peers          list online trusted devices (sorted by usage)\n"
-           "  send status         daemon status, mode, and memory usage\n"
-           "  send trust          list trusted certificates (trusted.conf)\n"
-           "  send pair           pair a new device (3-minute window)\n"
-           "  send guest [min]    toggle temporary untrusted receive (3 min default, 15 max)\n"
-           "  send untrust <name> remove a device from trusted list\n"
-           "  send daemon         run background receiver (--port N --dir DIR --sock PATH --alias NAME --bind-loopback --no-desktop)\n"
-           "Note: --guest sends once to an untrusted device without pairing.\n");
+    if (ls_is_ru()) {
+        ls_printf(
+            "Использование:\n"
+            "  send <путь...> [--to <имя|ip>] [--wait <сек>] [--guest] [--notify]\n"
+            "  send -t 'текст' [--to <имя|ip>] [--wait <сек>] [--guest] [--notify]\n"
+            "  send -c                 отправить буфер обмена (текст, файлы, PNG)\n"
+            "  send history [N|clear]  история передач (--sent, --received, --json)\n"
+            "  send peers              доверенные устройства (по частоте отправок)\n"
+            "  send status             статус демона, автозапуск, история и ОЗУ\n"
+            "  send trust              список доверенных сертификатов (trusted.conf)\n"
+            "  send pair               привязать новое устройство (окно 3 мин)\n"
+            "  send guest [мин]        временный приём без привязки (3..15 мин)\n"
+            "  send untrust <имя>      удалить устройство из доверенных\n"
+            "  send autostart [on|off] автозапуск фонового приёмника при входе\n"
+            "  send daemon [-d]        запустить приёмник (--port, --dir, --alias)\n"
+            "  send stop               остановить фоновый приёмник\n"
+            "Флаг --guest позволяет разово отправить файл чужому устройству.\n");
+    } else {
+        ls_printf(
+            "Usage:\n"
+            "  send <path...> [--to <alias|ip>] [--wait <sec>] [--guest] [--notify]\n"
+            "  send -t 'text' [--to <alias|ip>] [--wait <sec>] [--guest] [--notify]\n"
+            "  send -c                 send clipboard (text, files, or PNG image)\n"
+            "  send history [N|clear]  transfer history (--sent, --received, --json)\n"
+            "  send peers              list online trusted devices (by usage)\n"
+            "  send status             daemon status, autostart, history, and RAM\n"
+            "  send trust              list trusted fingerprints (trusted.conf)\n"
+            "  send pair               pair a new device (3-minute window)\n"
+            "  send guest [min]        toggle temporary untrusted receive (3..15m)\n"
+            "  send untrust <name>     remove matching entries from trusted.conf\n"
+            "  send autostart [on|off] manage login autostart (Run/launchd/systemd)\n"
+            "  send daemon [-d]        run receiver (-d, --port, --dir, --alias)\n"
+            "  send stop               stop running background receiver\n"
+            "Note: --guest sends once to an unpaired device without pairing.\n");
+    }
 }
 
 int ls_client_main(int argc, char **argv) {
-    struct sigaction sa_ign = { .sa_handler = SIG_IGN };
-    sigaction(SIGPIPE, &sa_ign, NULL);
-
     if (argc < 2) {
         print_usage();
         return 1;
+    }
+
+    if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0) {
+        print_usage();
+        return 0;
+    }
+
+    if (strcmp(argv[1], "autostart") == 0) {
+        return cmd_autostart(argc, argv);
+    }
+
+    if (strcmp(argv[1], "history") == 0) {
+        LsCrypto crypto;
+        if (!ls_crypto_init(&crypto, false, false)) {
+            ls_eprintf("%s\n", LS_TR("send: ошибка инициализации конфигурации",
+                                     "send: failed to initialize configuration"));
+            return 1;
+        }
+        int r = cmd_history(&crypto, argc, argv);
+        ls_crypto_free(&crypto);
+        return r;
     }
 
     const char *to_filter = NULL;
@@ -1072,7 +1232,7 @@ int ls_client_main(int argc, char **argv) {
         }
         if (!after_ddash && (strcmp(a, "-t") == 0 || strcmp(a, "--text") == 0)) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "send: missing argument for %s\n", a);
+                ls_eprintf(LS_TR("send: нужен аргумент для %s\n", "send: missing argument for %s\n"), a);
                 return 2;
             }
             text_arg = argv[++i];
@@ -1096,9 +1256,13 @@ int ls_client_main(int argc, char **argv) {
         }
     }
 
+    if (!text_arg && !from_clip && pos_cnt == 1 && strcmp(pos_args[0], "stop") == 0) {
+        return cmd_stop(sock_path);
+    }
+
     LsCrypto crypto;
     if (!ls_crypto_init(&crypto, false, true)) {
-        fprintf(stderr, "send: TLS initialization failed\n");
+        ls_eprintf("%s\n", LS_TR("send: ошибка инициализации TLS", "send: failed to initialize TLS"));
         return 1;
     }
 
@@ -1137,91 +1301,56 @@ int ls_client_main(int argc, char **argv) {
     }
 
     TxList list = { 0 };
-    char temp_clip_file[256] = "";
-    char *clip_text_alloc = NULL;
+    char temp_clip_file[512] = "";
+    LsClipData clip_data = { 0 };
 
     if (from_clip) {
-        char *const largv[] = { "wl-paste", "--list-types", NULL };
-        size_t tlen = 0;
-        char *types = run_capture_stdout(largv, &tlen);
-        if (types && strstr(types, "image/png")) {
-            char *const pargv[] = { "wl-paste", "--type", "image/png", NULL };
-            size_t ilen = 0;
-            char *img = run_capture_stdout(pargv, &ilen);
-            if (img && ilen > 0) {
+        if (ls_clipboard_read(&clip_data)) {
+            if (clip_data.kind == LS_CLIP_PNG && clip_data.len > 0) {
                 time_t t = time(NULL);
-                struct tm tm;
-                localtime_r(&t, &tm);
+                struct tm tm_loc;
+                memset(&tm_loc, 0, sizeof(tm_loc));
+                ls_localtime(t, &tm_loc);
                 char clip_name[64];
                 snprintf(clip_name, sizeof(clip_name),
                          "clipboard_%04d%02d%02d_%02d%02d%02d.png",
-                         tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                         tm.tm_hour, tm.tm_min, tm.tm_sec);
-                const char *rt = getenv("XDG_RUNTIME_DIR");
-                snprintf(temp_clip_file, sizeof(temp_clip_file),
-                         "%s/localsend-clip-XXXXXX.png",
-                         (rt && *rt) ? rt : "/tmp");
-                int fd = mkstemps(temp_clip_file, 4);
-                if (fd >= 0) {
-                    fchmod(fd, 0600);
-                    fcntl(fd, F_SETFD, FD_CLOEXEC);
-                    size_t off = 0;
-                    while (off < ilen) {
-                        ssize_t w = write(fd, img + off, ilen - off);
-                        if (w <= 0) break;
-                        off += (size_t)w;
-                    }
-                    close(fd);
-                    txlist_add(&list, temp_clip_file, clip_name, (int64_t)ilen);
+                         tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+                         tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
+                if (ls_create_temp_png(clip_data.data, clip_data.len,
+                                       temp_clip_file, sizeof(temp_clip_file))) {
+                    txlist_add(&list, temp_clip_file, clip_name, (int64_t)clip_data.len);
                 }
-            }
-            free(img);
-        } else if (types && strstr(types, "text/uri-list")) {
-            char *const uargv[] = { "wl-paste", "--type", "text/uri-list", NULL };
-            size_t ulen = 0;
-            char *uris = run_capture_stdout(uargv, &ulen);
-            if (uris) {
+            } else if (clip_data.kind == LS_CLIP_FILES && clip_data.data) {
                 char *save = NULL;
-                for (char *ln = strtok_r(uris, "\r\n", &save); ln; ln = strtok_r(NULL, "\r\n", &save)) {
-                    if (strncmp(ln, "file://", 7) == 0) {
-                        char *path = ln + 7;
-                        url_decode_str(path);
-                        char *pargv[1] = { path };
-                        collect_inputs(&list, 1, pargv, 0);
+                for (char *ln = ls_strtok_r(clip_data.data, "\r\n", &save);
+                     ln; ln = ls_strtok_r(NULL, "\r\n", &save)) {
+                    if (*ln) {
+                        const char *one[1] = { ln };
+                        collect_inputs(&list, 1, one, 0);
                     }
                 }
-                free(uris);
+            } else if (clip_data.kind == LS_CLIP_TEXT && clip_data.data && clip_data.len > 0) {
+                text_arg = clip_data.data;
             }
         }
-        if (list.count == 0) {
-            char *const targv[] = { "wl-paste", "--no-newline", NULL };
-            size_t clen = 0;
-            clip_text_alloc = run_capture_stdout(targv, &clen);
-            if (!clip_text_alloc || clen == 0) {
-                free(clip_text_alloc);
-                char *const xargv[] = { "xclip", "-o", "-selection", "clipboard", NULL };
-                clip_text_alloc = run_capture_stdout(xargv, &clen);
-            }
-            if (!clip_text_alloc || clen == 0) {
-                free(clip_text_alloc);
-                char *const sargv[] = { "xsel", "--clipboard", "--output", NULL };
-                clip_text_alloc = run_capture_stdout(sargv, &clen);
-            }
-            if (clip_text_alloc && clen > 0) {
-                text_arg = clip_text_alloc;
-            }
-        }
-        free(types);
         if (!text_arg && list.count == 0) {
-            fprintf(stderr, "send: clipboard is empty\n");
-            if (use_notify) notify_replace(0, "dialog-warning-symbolic", "LocalSend", "Clipboard is empty", false);
+            const char *emsg = LS_TR("буфер обмена пуст", "clipboard is empty");
+            ls_eprintf("send: %s\n", emsg);
+            if (use_notify) {
+                ls_notify_status(0, "dialog-warning-symbolic", "LocalSend",
+                                 LS_TR("Буфер обмена пуст", "Clipboard is empty"), false);
+            }
+            ls_clip_data_free(&clip_data);
             ls_crypto_free(&crypto);
             return 1;
         }
     } else if (!text_arg) {
-        if (pos_cnt == 0 || !collect_inputs(&list, pos_cnt, (char **)pos_args, 0)) {
+        if (pos_cnt == 0 || !collect_inputs(&list, pos_cnt, pos_args, 0)) {
             if (pos_cnt == 0) print_usage();
-            if (use_notify) notify_replace(0, "dialog-error-symbolic", "LocalSend", "No files to send", false);
+            if (use_notify) {
+                ls_notify_status(0, "dialog-error-symbolic", "LocalSend",
+                                 LS_TR("Нет файлов для отправки", "No files to send"), false);
+            }
             free(list.items);
             ls_crypto_free(&crypto);
             return 1;
@@ -1234,16 +1363,18 @@ int ls_client_main(int argc, char **argv) {
     if (!resolve_target_peer(&crypto, sock_path, to_filter, wait_sec, guest_mode,
                              use_notify, &notify_id, &peer, &cancelled)) {
         if (cancelled) {
-            printf("Transfer cancelled.\n");
+            ls_printf("%s\n", LS_TR("Отправка отменена.", "Transfer cancelled."));
         } else {
             const char *msg = guest_mode
-                ? "Device not found. Open LocalSend on the target device."
-                : "Trusted device not found. Open LocalSend on your device.";
-            fprintf(stderr, "send: %s\n", msg);
-            if (use_notify) notify_replace(notify_id, "dialog-error-symbolic", "LocalSend", msg, false);
+                ? LS_TR("Устройство не найдено. Открой LocalSend на устройстве.",
+                        "Device not found. Open LocalSend on the target device.")
+                : LS_TR("Доверенное устройство не найдено. Открой LocalSend на телефоне.",
+                        "Trusted device not found. Open LocalSend on your device.");
+            ls_eprintf("send: %s\n", msg);
+            if (use_notify) ls_notify_status(notify_id, "dialog-error-symbolic", "LocalSend", msg, false);
         }
-        if (temp_clip_file[0]) unlink(temp_clip_file);
-        free(clip_text_alloc);
+        if (temp_clip_file[0]) ls_unlink_file(temp_clip_file);
+        ls_clip_data_free(&clip_data);
         free(list.items);
         ls_crypto_free(&crypto);
         return 1;
@@ -1254,47 +1385,64 @@ int ls_client_main(int argc, char **argv) {
     bool peer_trusted = ls_is_trusted_fp(&crypto, peer.fingerprint);
     if (text_arg) {
         ok = send_text_to_peer(&crypto, &peer, !guest_mode, text_arg, err_buf, sizeof(err_buf));
+        record_client_history(&crypto, from_clip ? "clip" : "text", ok, &peer,
+                              1, (int64_t)strlen(text_arg), "[text]", ok ? "" : err_buf);
         if (ok) {
             if (peer_trusted) ls_usage_increment(&crypto, peer.fingerprint);
-            printf("Sent message to %s (%s)\n", peer.alias, peer.ip);
+            ls_printf(LS_TR("Отправлено сообщение на %s (%s)\n", "Sent text message to %s (%s)\n"),
+                      peer.alias, peer.ip);
             if (use_notify) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "Text sent to %s", peer.alias);
-                notify_replace(notify_id, "emblem-ok-symbolic", "LocalSend", msg, false);
+                snprintf(msg, sizeof(msg),
+                         LS_TR("Текст отправлен на %s", "Text sent to %s"), peer.alias);
+                ls_notify_status(notify_id, "emblem-ok-symbolic", "LocalSend", msg, false);
             }
         }
     } else {
         ok = send_files_to_peer(&crypto, &peer, !guest_mode, &list, use_notify, &notify_id, err_buf, sizeof(err_buf));
+        char hist_item[256];
+        if (list.count == 1) {
+            snprintf(hist_item, sizeof(hist_item), "%.255s", list.items[0].rel_name);
+        } else {
+            snprintf(hist_item, sizeof(hist_item), "%.220s (+%d)", list.items[0].rel_name, list.count - 1);
+        }
+        record_client_history(&crypto,
+                              from_clip ? "clip" : (list.count > 1 ? "files" : "file"),
+                              ok, &peer, list.count, list.total_bytes, hist_item, ok ? "" : err_buf);
         if (ok) {
             if (peer_trusted) ls_usage_increment(&crypto, peer.fingerprint);
             char sz_str[32];
             ls_format_bytes(list.total_bytes, sz_str, sizeof(sz_str));
-            printf("Sent to %s (%s): %d files, %s\n", peer.alias, peer.ip, list.count, sz_str);
+            ls_printf(LS_TR("Отправлено на %s (%s): %d шт., %s\n",
+                            "Sent to %s (%s): %d file(s), %s\n"),
+                      peer.alias, peer.ip, list.count, sz_str);
             if (use_notify) {
                 char msg[256];
                 if (list.count == 1) {
                     snprintf(msg, sizeof(msg), "%.160s (%s) -> %.48s", list.items[0].rel_name, sz_str, peer.alias);
                 } else {
-                    snprintf(msg, sizeof(msg), "%d files (%s) -> %s", list.count, sz_str, peer.alias);
+                    snprintf(msg, sizeof(msg),
+                             LS_TR("Файлов: %d (%s) -> %s", "%d files (%s) -> %s"),
+                             list.count, sz_str, peer.alias);
                 }
-                char escaped[512];
-                ls_escape_markup(msg, escaped, sizeof(escaped));
-                notify_replace(notify_id, "emblem-ok-symbolic", "Sent", escaped, false);
+                ls_notify_status(notify_id, "emblem-ok-symbolic",
+                                 LS_TR("Отправлено", "Sent"), msg, false);
             }
         }
     }
 
     if (!ok) {
-        fprintf(stderr, "send: error: %s\n", err_buf[0] ? err_buf : "transfer failed");
+        const char *fallback_err = LS_TR("передача не удалась", "transfer failed");
+        ls_eprintf(LS_TR("send: ошибка: %s\n", "send: error: %s\n"),
+                   err_buf[0] ? err_buf : fallback_err);
         if (use_notify) {
-            char escaped[512];
-            ls_escape_markup(err_buf[0] ? err_buf : "Transfer failed", escaped, sizeof(escaped));
-            notify_replace(notify_id, "dialog-error-symbolic", "LocalSend", escaped, false);
+            ls_notify_status(notify_id, "dialog-error-symbolic", "LocalSend",
+                             err_buf[0] ? err_buf : fallback_err, false);
         }
     }
 
-    if (temp_clip_file[0]) unlink(temp_clip_file);
-    free(clip_text_alloc);
+    if (temp_clip_file[0]) ls_unlink_file(temp_clip_file);
+    ls_clip_data_free(&clip_data);
     free(list.items);
     ls_crypto_free(&crypto);
     return ok ? 0 : 1;

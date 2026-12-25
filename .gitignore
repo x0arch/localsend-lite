@@ -1,6 +1,11 @@
 send
+send.exe
 test-localsend
+test-localsend.exe
+build/
+build-*/
 *.o
+*.pdb
 *.tmp
 *.part
 

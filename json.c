@@ -10,6 +10,76 @@
 #define JSON_MAX_DEPTH 32
 #define ARENA_BLOCK_SIZE 4096
 
+/* ---- Portable string helpers ---- */
+
+int ls_strcasecmp(const char *a, const char *b) {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+int ls_strncasecmp(const char *a, const char *b, size_t n) {
+    if (n == 0 || a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb || ca == 0) return ca - cb;
+    }
+    return 0;
+}
+
+const char *ls_strcasestr(const char *haystack, const char *needle) {
+    if (!haystack || !needle) return NULL;
+    if (!*needle) return haystack;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        if (ls_strncasecmp(p, needle, nlen) == 0) return p;
+    }
+    return NULL;
+}
+
+const void *ls_memmem(const void *haystack, size_t hlen, const void *needle, size_t nlen) {
+    if (!haystack || !needle) return NULL;
+    if (nlen == 0) return haystack;
+    if (hlen < nlen) return NULL;
+    const uint8_t *h = (const uint8_t *)haystack;
+    const uint8_t *n = (const uint8_t *)needle;
+    size_t limit = hlen - nlen;
+    for (size_t i = 0; i <= limit; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, nlen) == 0) return h + i;
+    }
+    return NULL;
+}
+
+char *ls_strtok_r(char *str, const char *delim, char **saveptr) {
+    char *s = str ? str : *saveptr;
+    if (!s) return NULL;
+    s += strspn(s, delim);
+    if (*s == '\0') {
+        *saveptr = NULL;
+        return NULL;
+    }
+    char *tok = s;
+    s = strpbrk(tok, delim);
+    if (!s) {
+        *saveptr = NULL;
+    } else {
+        *s = '\0';
+        *saveptr = s + 1;
+    }
+    return tok;
+}
+
 /* ---- String buffer ---- */
 
 void sbuf_init(SBuf *sb, size_t initial_cap) {
@@ -215,7 +285,6 @@ static void utf8_append(SBuf *sb, uint32_t cp) {
 static char *parse_string_raw(JParser *jp) {
     if (jp->p >= jp->end || *jp->p != '"') return NULL;
     jp->p++;
-    /* Fast path: scan for closing quote with no escapes */
     const char *scan = jp->p;
     while (scan < jp->end) {
         unsigned char c = (unsigned char)*scan;
@@ -306,7 +375,7 @@ static JVal *parse_value(JParser *jp);
 static JVal *parse_array(JParser *jp) {
     if (jp->depth >= JSON_MAX_DEPTH) return NULL;
     jp->depth++;
-    jp->p++; /* skip '[' */
+    jp->p++;
     skip_ws(jp);
 
     JVal *v = arena_alloc(jp->doc, sizeof(JVal), _Alignof(JVal));
@@ -372,7 +441,7 @@ static JVal *parse_array(JParser *jp) {
 static JVal *parse_object(JParser *jp) {
     if (jp->depth >= JSON_MAX_DEPTH) return NULL;
     jp->depth++;
-    jp->p++; /* skip '{' */
+    jp->p++;
     skip_ws(jp);
 
     JVal *v = arena_alloc(jp->doc, sizeof(JVal), _Alignof(JVal));

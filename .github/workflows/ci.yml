@@ -7,21 +7,77 @@ on:
     branches: [main]
 
 jobs:
-  build-and-test:
+  linux:
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v4
-
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            libssl-dev
+          sudo apt-get install -y --no-install-recommends build-essential cmake libssl-dev
+      - name: Build and test (Make)
+        run: |
+          make clean
+          make all
+          make test
+      - name: Build and test (CMake)
+        run: |
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
 
-      - name: Build
-        run: make all
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL 3
+        run: brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+      - name: Build and run C integration tests
+        run: |
+          make clean
+          make all
+          make test
+          ./send --help
 
-      - name: Run C unit & integration tests
-        run: make test
+  windows-mingw:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-openssl
+      - name: Build and run C integration tests (MinGW UCRT64)
+        env:
+          LS_NO_GUI: "1"
+        run: |
+          make TARGET_OS=Windows CC=gcc \
+            OPENSSL_STATIC_LIBS="/ucrt64/lib/libssl.a /ucrt64/lib/libcrypto.a" \
+            all test
+          ./send.exe --help
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build with MSVC + CMake
+        run: |
+          cmake -B build-msvc
+          cmake --build build-msvc --config Release
+      - name: Run C unit & integration tests (MSVC)
+        env:
+          LS_NO_GUI: "1"
+        run: |
+          ctest --test-dir build-msvc -C Release --output-on-failure
+          .\build-msvc\Release\send.exe --help

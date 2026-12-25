@@ -67,6 +67,70 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test on macOS (${{ matrix.arch }})
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          make
+          make test
+          mkdir -p dist localsend-lite/packaging
+          cp send README.md LICENSE VERSION localsend-lite/
+          cp -R packaging/macos localsend-lite/packaging/
+          tar -czf "dist/localsend-lite-macos-${{ matrix.arch }}.tar.gz" localsend-lite
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            zip
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-openssl
+      - name: Build static single-file send.exe and run integration tests
+        env:
+          LS_NO_GUI: "1"
+        run: |
+          make TARGET_OS=Windows CC=gcc \
+            OPENSSL_STATIC_LIBS="/ucrt64/lib/libssl.a /ucrt64/lib/libcrypto.a" \
+            all test
+          mkdir -p dist localsend-lite/packaging
+          cp send.exe README.md LICENSE VERSION localsend-lite/
+          cp -R packaging/windows localsend-lite/packaging/
+          zip -r dist/localsend-lite-windows-x86_64.zip localsend-lite
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
   arch:
     runs-on: ubuntu-24.04
     steps:
@@ -136,7 +200,7 @@ jobs:
           if-no-files-found: error
 
   draft:
-    needs: [build, arch, fedora]
+    needs: [build, macos, windows, arch, fedora]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -156,9 +220,8 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes --notes-file - <<'NOTES'
-          LocalSend Lite for Linux x86_64 sends and receives files from the terminal.
-          Packages support Arch Linux, Debian 13, Ubuntu 24.04 and Fedora 44. For manual installation, extract the archive and run
-          `install -Dm755 localsend-lite/send ~/.local/bin/send`. See the bundled README for optional clipboard helpers.
+          LocalSend Lite sends and receives files on Linux, macOS, and Windows.
+          Packages support Arch Linux, Debian 13, Ubuntu 24.04, Fedora 44, macOS (arm64 / x86_64), and Windows x86_64.
           This is an unofficial implementation. Use a trusted network.
 
           Check the downloaded files with `sha256sum -c SHA256SUMS.txt --ignore-missing`.

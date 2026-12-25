@@ -1,82 +1,14 @@
 #include "localsend.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <ifaddrs.h>
-#include <linux/netlink.h>
-#include <linux/rtnetlink.h>
-#include <net/if.h>
-#include <netinet/tcp.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-static bool is_virtual_iface_name(const char *name) {
-    if (!name || !*name) return true;
-    static const char *const prefixes[] = {
-        "lo", "Meta", "meta", "tun", "tap", "utun",
-        "wg", "docker", "br-", "veth", "virbr", "tailscale", "zt"
-    };
-    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        size_t plen = strlen(prefixes[i]);
-        if (strcmp(prefixes[i], "lo") == 0) {
-            if (strcmp(name, "lo") == 0) return true;
-        } else if (strncmp(name, prefixes[i], plen) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool is_disallowed_ipv4(uint32_t ip_host) {
-    if ((ip_host >> 24) == 127) return true;                  /* 127.0.0.0/8 */
-    if ((ip_host >> 16) == 0xA9FEu) return true;              /* 169.254.0.0/16 */
-    if ((ip_host & 0xFFFE0000u) == 0xC6120000u) return true;  /* 198.18.0.0/15 (FakeIP/Clash) */
-    if (ip_host == 0) return true;
-    return false;
-}
 
 int ls_list_lan_ifaces(LanIface *out, int max_ifaces) {
-    struct ifaddrs *ifa = NULL;
-    if (getifaddrs(&ifa) != 0) return 0;
-    int count = 0;
-    for (struct ifaddrs *it = ifa; it && count < max_ifaces; it = it->ifa_next) {
-        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
-        if (!(it->ifa_flags & IFF_UP)) continue;
-        if (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) continue;
-        if (is_virtual_iface_name(it->ifa_name)) continue;
-
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)it->ifa_addr;
-        uint32_t ip_host = ntohl(sin->sin_addr.s_addr);
-        if (is_disallowed_ipv4(ip_host)) continue;
-
-        unsigned int idx = if_nametoindex(it->ifa_name);
-        if (idx == 0) continue;
-
-        LanIface *li = &out[count];
-        memset(li, 0, sizeof(*li));
-        snprintf(li->name, sizeof(li->name), "%s", it->ifa_name);
-        li->ifindex = (int)idx;
-        li->ip = sin->sin_addr;
-        if (it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET) {
-            li->mask = ((const struct sockaddr_in *)it->ifa_netmask)->sin_addr;
-        } else {
-            li->mask.s_addr = htonl(0xFFFFFF00u);
-        }
-        inet_ntop(AF_INET, &li->ip, li->ip_str, sizeof(li->ip_str));
-        count++;
-    }
-    freeifaddrs(ifa);
-    return count;
+    return ls_platform_list_lan_ifaces(out, max_ifaces);
 }
 
 void ls_normalize_ip(const struct sockaddr_storage *ss, char *out, size_t out_sz) {
@@ -97,117 +29,21 @@ void ls_normalize_ip(const struct sockaddr_storage *ss, char *out, size_t out_sz
     }
 }
 
-int ls_tcp_listen(uint16_t port, bool loopback_only) {
-    int fd = -1;
-    if (!loopback_only) {
-        fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd >= 0) {
-            int off = 0;
-            int one = 1;
-            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            struct sockaddr_in6 addr6;
-            memset(&addr6, 0, sizeof(addr6));
-            addr6.sin6_family = AF_INET6;
-            addr6.sin6_addr = in6addr_any;
-            addr6.sin6_port = htons(port);
-            if (bind(fd, (struct sockaddr *)&addr6, sizeof(addr6)) == 0 && listen(fd, 64) == 0) {
-                return fd;
-            }
-            close(fd);
-            fd = -1;
-        }
-    }
-
-    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr4;
-    memset(&addr4, 0, sizeof(addr4));
-    addr4.sin_family = AF_INET;
-    addr4.sin_port = htons(port);
-    addr4.sin_addr.s_addr = loopback_only ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
-    if (bind(fd, (struct sockaddr *)&addr4, sizeof(addr4)) != 0 || listen(fd, 64) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+ls_sock_t ls_tcp_listen(uint16_t port, bool loopback_only) {
+    return ls_platform_tcp_listen(port, loopback_only);
 }
 
-int ls_udp_open(uint16_t port, bool loopback_only) {
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-
-    unsigned char ttl = 1;
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
-    unsigned char loop = loopback_only ? 1 : 0;
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = loopback_only ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-
-    if (loopback_only) {
-        struct ip_mreqn mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        inet_pton(AF_INET, LS_MCAST_ADDR, &mreq.imr_multiaddr);
-        mreq.imr_address.s_addr = htonl(INADDR_LOOPBACK);
-        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-    } else {
-        LanIface ifaces[16];
-        int n = ls_list_lan_ifaces(ifaces, 16);
-        for (int i = 0; i < n; i++) {
-            struct ip_mreqn mreq;
-            memset(&mreq, 0, sizeof(mreq));
-            inet_pton(AF_INET, LS_MCAST_ADDR, &mreq.imr_multiaddr);
-            mreq.imr_address = ifaces[i].ip;
-            mreq.imr_ifindex = ifaces[i].ifindex;
-            setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-        }
-    }
-    return fd;
-}
-
-int ls_netlink_open(void) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-    struct sockaddr_nl sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.nl_family = AF_NETLINK;
-    sa.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_LINK;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+ls_sock_t ls_udp_open(uint16_t port, bool loopback_only) {
+    return ls_platform_udp_open(port, loopback_only);
 }
 
 static bool same_lan_iface(const LanIface *a, const LanIface *b) {
     return a->ifindex == b->ifindex && a->ip.s_addr == b->ip.s_addr;
 }
 
-static bool mcast_membership_op(int udp_fd, int optname, const LanIface *iface) {
-    struct ip_mreqn mreq;
-    memset(&mreq, 0, sizeof(mreq));
-    inet_pton(AF_INET, LS_MCAST_ADDR, &mreq.imr_multiaddr);
-    mreq.imr_address = iface->ip;
-    mreq.imr_ifindex = iface->ifindex;
-    return setsockopt(udp_fd, IPPROTO_IP, optname, &mreq, sizeof(mreq)) == 0;
-}
-
-int ls_udp_sync_mcast(int udp_fd, bool loopback_only, LanIface *joined,
+int ls_udp_sync_mcast(ls_sock_t udp_sock, bool loopback_only, LanIface *joined,
                       int *joined_count, int max_joined, bool force_rejoin) {
-    if (udp_fd < 0 || !joined || !joined_count || max_joined <= 0) return 0;
+    if (!ls_sock_valid(udp_sock) || !joined || !joined_count || max_joined <= 0) return 0;
     if (loopback_only) return *joined_count;
 
     LanIface cur[16];
@@ -223,7 +59,7 @@ int ls_udp_sync_mcast(int udp_fd, bool loopback_only, LanIface *joined,
             }
         }
         if (!still_present) {
-            (void)mcast_membership_op(udp_fd, IP_DROP_MEMBERSHIP, &joined[j]);
+            (void)ls_platform_mcast_op(udp_sock, false, &joined[j]);
         }
     }
 
@@ -238,10 +74,10 @@ int ls_udp_sync_mcast(int udp_fd, bool loopback_only, LanIface *joined,
             }
         }
         if (was_joined && force_rejoin) {
-            (void)mcast_membership_op(udp_fd, IP_DROP_MEMBERSHIP, &cur[i]);
+            (void)ls_platform_mcast_op(udp_sock, false, &cur[i]);
         }
         if (!was_joined || force_rejoin) {
-            if (mcast_membership_op(udp_fd, IP_ADD_MEMBERSHIP, &cur[i]) || errno == EADDRINUSE) {
+            if (ls_platform_mcast_op(udp_sock, true, &cur[i])) {
                 next_joined[next_n++] = cur[i];
             }
         } else {
@@ -254,181 +90,55 @@ int ls_udp_sync_mcast(int udp_fd, bool loopback_only, LanIface *joined,
     return next_n;
 }
 
-void ls_udp_send_mcast(int udp_fd, uint16_t port, const char *data, size_t len, bool loopback_only) {
-    if (udp_fd < 0 || !data || len == 0) return;
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(port);
-
-    if (loopback_only) {
-        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        sendto(udp_fd, data, len, 0, (struct sockaddr *)&dst, sizeof(dst));
-        return;
-    }
-
-    inet_pton(AF_INET, LS_MCAST_ADDR, &dst.sin_addr);
-    LanIface ifaces[16];
-    int n = ls_list_lan_ifaces(ifaces, 16);
-    for (int i = 0; i < n; i++) {
-        struct ip_mreqn mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        mreq.imr_address = ifaces[i].ip;
-        mreq.imr_ifindex = ifaces[i].ifindex;
-        if (setsockopt(udp_fd, IPPROTO_IP, IP_MULTICAST_IF, &mreq, sizeof(mreq)) == 0) {
-            sendto(udp_fd, data, len, 0, (struct sockaddr *)&dst, sizeof(dst));
-        }
-    }
+void ls_udp_send_mcast(ls_sock_t udp_sock, uint16_t port, const char *data, size_t len, bool loopback_only) {
+    ls_platform_udp_send_mcast(udp_sock, port, data, len, loopback_only);
 }
 
-int ls_unix_listen(const char *sock_path) {
-    if (!sock_path || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
-    struct stat st;
-    if (lstat(sock_path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode)) return -1;
-        if (unlink(sock_path) != 0) return -1;
-    } else if (errno != ENOENT) {
-        return -1;
-    }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un un;
-    memset(&un, 0, sizeof(un));
-    un.sun_family = AF_UNIX;
-    snprintf(un.sun_path, sizeof(un.sun_path), "%s", sock_path);
-    if (bind(fd, (struct sockaddr *)&un, sizeof(un)) != 0 || listen(fd, 8) != 0) {
-        close(fd);
-        return -1;
-    }
-    chmod(sock_path, 0600);
-    return fd;
-}
-
-static void set_socket_timeouts(int fd, int timeout_ms) {
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-int ls_unix_connect(const char *sock_path) {
-    if (!sock_path || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un un;
-    memset(&un, 0, sizeof(un));
-    un.sun_family = AF_UNIX;
-    snprintf(un.sun_path, sizeof(un.sun_path), "%s", sock_path);
-    if (connect(fd, (struct sockaddr *)&un, sizeof(un)) != 0) {
-        close(fd);
-        return -1;
-    }
-    set_socket_timeouts(fd, 3000);
-    return fd;
-}
-
-int ls_tcp_connect_timeout(const char *ip, uint16_t port, int timeout_ms) {
-    struct sockaddr_storage ss;
-    socklen_t slen = 0;
-    memset(&ss, 0, sizeof(ss));
-    struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
-    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
-    if (inet_pton(AF_INET, ip, &s4->sin_addr) == 1) {
-        s4->sin_family = AF_INET;
-        s4->sin_port = htons(port);
-        slen = sizeof(*s4);
-    } else if (inet_pton(AF_INET6, ip, &s6->sin6_addr) == 1) {
-        s6->sin6_family = AF_INET6;
-        s6->sin6_port = htons(port);
-        slen = sizeof(*s6);
-    } else {
-        return -1;
-    }
-
-    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    int rc = connect(fd, (struct sockaddr *)&ss, slen);
-    if (rc != 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
-    }
-    if (rc != 0) {
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr <= 0 || !(pfd.revents & POLLOUT)) {
-            close(fd);
-            return -1;
-        }
-        int err = 0;
-        socklen_t elen = sizeof(err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
-            close(fd);
-            return -1;
-        }
-    }
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    set_socket_timeouts(fd, timeout_ms > 1000 ? timeout_ms : 5000);
-    return fd;
+ls_sock_t ls_tcp_connect_timeout(const char *ip, uint16_t port, int timeout_ms) {
+    return ls_platform_tcp_connect_timeout(ip, port, timeout_ms);
 }
 
 static ssize_t conn_read_raw(Conn *c, void *buf, size_t len) {
     if (c->ssl) {
+        int chunk = len > 0x7FFFFFFF ? 0x7FFFFFFF : (int)len;
         while (true) {
-            int r = SSL_read(c->ssl, buf, (int)len);
+            int r = SSL_read(c->ssl, buf, chunk);
             if (r > 0) return r;
             int err = SSL_get_error(c->ssl, r);
             if (err == SSL_ERROR_ZERO_RETURN) return 0;
-            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
-                (err == SSL_ERROR_SYSCALL && errno == EINTR)) {
-                continue;
-            }
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
             return -1;
         }
-    } else {
-        while (true) {
-            ssize_t r = recv(c->fd, buf, len, 0);
-            if (r < 0 && errno == EINTR) continue;
-            return r;
-        }
     }
+    return ls_sock_recv(c->sock, buf, len, false);
 }
 
 bool conn_write_all(Conn *c, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
     while (off < len) {
+        size_t rem = len - off;
+        int chunk = rem > 0x7FFFFFFF ? 0x7FFFFFFF : (int)rem;
         if (c->ssl) {
-            int w = SSL_write(c->ssl, p + off, (int)(len - off));
+            int w = SSL_write(c->ssl, p + off, chunk);
             if (w > 0) {
                 off += (size_t)w;
                 continue;
             }
             int err = SSL_get_error(c->ssl, w);
-            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
-                (err == SSL_ERROR_SYSCALL && errno == EINTR)) {
-                continue;
-            }
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
             return false;
         } else {
-            ssize_t w = send(c->fd, p + off, len - off, MSG_NOSIGNAL);
-            if (w > 0) {
-                off += (size_t)w;
-                continue;
-            }
-            if (w < 0 && errno == EINTR) continue;
-            return false;
+            ssize_t w = ls_sock_send(c->sock, p + off, rem);
+            if (w <= 0) return false;
+            off += (size_t)w;
         }
     }
     return true;
 }
 
 static bool ci_starts_with(const char *s, const char *prefix) {
-    size_t plen = strlen(prefix);
-    return strncasecmp(s, prefix, plen) == 0;
+    return ls_strncasecmp(s, prefix, strlen(prefix)) == 0;
 }
 
 static void url_decode_inplace(char *s) {
@@ -481,7 +191,7 @@ bool http_read_request(Conn *c, HttpReq *req) {
         if (r <= 0) return false;
         used += (size_t)r;
         buf[used] = '\0';
-        hdr_end = memmem(buf, used, "\r\n\r\n", 4);
+        hdr_end = ls_memmem(buf, used, "\r\n\r\n", 4);
         if (hdr_end) break;
     }
     if (!hdr_end) return false;
@@ -527,15 +237,15 @@ bool http_read_request(Conn *c, HttpReq *req) {
             *colon = '\0';
             char *val = colon + 1;
             while (*val == ' ' || *val == '\t') val++;
-            if (strcasecmp(cur, "Content-Length") == 0) {
+            if (ls_strcasecmp(cur, "Content-Length") == 0) {
                 req->content_length = strtoll(val, NULL, 10);
-            } else if (strcasecmp(cur, "Transfer-Encoding") == 0) {
-                if (strcasestr(val, "chunked")) req->chunked = true;
-            } else if (strcasecmp(cur, "Expect") == 0) {
-                if (strcasestr(val, "100-continue")) req->expect_100 = true;
-            } else if (strcasecmp(cur, "Connection") == 0) {
-                if (strcasestr(val, "close")) req->keep_alive = false;
-                else if (strcasestr(val, "keep-alive")) req->keep_alive = true;
+            } else if (ls_strcasecmp(cur, "Transfer-Encoding") == 0) {
+                if (ls_strcasestr(val, "chunked")) req->chunked = true;
+            } else if (ls_strcasecmp(cur, "Expect") == 0) {
+                if (ls_strcasestr(val, "100-continue")) req->expect_100 = true;
+            } else if (ls_strcasecmp(cur, "Connection") == 0) {
+                if (ls_strcasestr(val, "close")) req->keep_alive = false;
+                else if (ls_strcasestr(val, "keep-alive")) req->keep_alive = true;
             }
         }
         cur = next + 2;
@@ -608,19 +318,7 @@ static bool reader_read_line(ConnReader *cr, char *out, size_t out_sz) {
     return false;
 }
 
-static void flush_file_cache_window(int fd, int64_t total, int64_t *sync_off, int64_t *evict_off) {
-    const int64_t win = 16 * 1024 * 1024;
-    if (fd < 0 || total - *sync_off < win) return;
-    if (*sync_off > *evict_off) {
-        /* Non-blocking hint: drop already-flushed clean pages without stalling TCP reads */
-        (void)posix_fadvise(fd, *evict_off, *sync_off - *evict_off, POSIX_FADV_DONTNEED);
-        *evict_off = *sync_off;
-    }
-    (void)sync_file_range(fd, *sync_off, total - *sync_off, SYNC_FILE_RANGE_WRITE);
-    *sync_off = total;
-}
-
-static int stream_body_generic(Conn *c, HttpReq *req, int out_fd, SBuf *out_sb, int64_t max_bytes,
+static int stream_body_generic(Conn *c, HttpReq *req, ls_file_t out_file, SBuf *out_sb, int64_t max_bytes,
                                uint8_t sha256_out[32], int64_t *bytes_written) {
     ConnReader cr;
     reader_init(&cr, c, req->initial_body, req->initial_len);
@@ -644,6 +342,7 @@ static int stream_body_generic(Conn *c, HttpReq *req, int out_fd, SBuf *out_sb, 
     int64_t evict_off = 0;
     bool ok = true;
     bool too_large = false;
+    bool has_file = ls_file_valid(out_file);
 
     if (req->chunked) {
         char line[128];
@@ -701,18 +400,11 @@ static int stream_body_generic(Conn *c, HttpReq *req, int out_fd, SBuf *out_sb, 
                     break;
                 }
                 if (md) EVP_DigestUpdate(md, buf, (size_t)r);
-                if (out_fd >= 0) {
-                    size_t woff = 0;
-                    while (woff < (size_t)r) {
-                        ssize_t w = write(out_fd, buf + woff, (size_t)r - woff);
-                        if (w <= 0) {
-                            if (w < 0 && errno == EINTR) continue;
-                            ok = false;
-                            break;
-                        }
-                        woff += (size_t)w;
+                if (has_file) {
+                    if (!ls_file_write_all(out_file, buf, (size_t)r)) {
+                        ok = false;
+                        break;
                     }
-                    if (!ok) break;
                 } else if (out_sb) {
                     sbuf_append(out_sb, (const char *)buf, (size_t)r);
                     if (out_sb->oom) {
@@ -722,7 +414,7 @@ static int stream_body_generic(Conn *c, HttpReq *req, int out_fd, SBuf *out_sb, 
                 }
                 rem -= (size_t)r;
                 total += r;
-                if (out_fd >= 0) flush_file_cache_window(out_fd, total, &sync_off, &evict_off);
+                if (has_file) ls_file_flush_window(out_file, total, &sync_off, &evict_off);
             }
             if (!ok) break;
             char crlf[2];
@@ -750,18 +442,11 @@ static int stream_body_generic(Conn *c, HttpReq *req, int out_fd, SBuf *out_sb, 
                     break;
                 }
                 if (md) EVP_DigestUpdate(md, buf, (size_t)r);
-                if (out_fd >= 0) {
-                    size_t woff = 0;
-                    while (woff < (size_t)r) {
-                        ssize_t w = write(out_fd, buf + woff, (size_t)r - woff);
-                        if (w <= 0) {
-                            if (w < 0 && errno == EINTR) continue;
-                            ok = false;
-                            break;
-                        }
-                        woff += (size_t)w;
+                if (has_file) {
+                    if (!ls_file_write_all(out_file, buf, (size_t)r)) {
+                        ok = false;
+                        break;
                     }
-                    if (!ok) break;
                 } else if (out_sb) {
                     sbuf_append(out_sb, (const char *)buf, (size_t)r);
                     if (out_sb->oom) {
@@ -771,7 +456,7 @@ static int stream_body_generic(Conn *c, HttpReq *req, int out_fd, SBuf *out_sb, 
                 }
                 rem -= r;
                 total += r;
-                if (out_fd >= 0) flush_file_cache_window(out_fd, total, &sync_off, &evict_off);
+                if (has_file) ls_file_flush_window(out_file, total, &sync_off, &evict_off);
             }
         }
     } else if (out_sb) {
@@ -795,7 +480,7 @@ bool http_read_body_mem(Conn *c, HttpReq *req, char **out_buf, size_t *out_len, 
     SBuf sb;
     sbuf_init(&sb, 256);
     int64_t written = 0;
-    if (stream_body_generic(c, req, -1, &sb, (int64_t)max_bytes, NULL, &written) != 0 || sb.oom) {
+    if (stream_body_generic(c, req, LS_INVALID_FILE, &sb, (int64_t)max_bytes, NULL, &written) != 0 || sb.oom) {
         sbuf_free(&sb);
         return false;
     }
@@ -804,13 +489,13 @@ bool http_read_body_mem(Conn *c, HttpReq *req, char **out_buf, size_t *out_len, 
     return true;
 }
 
-int http_stream_body_to_fd_limit(Conn *c, HttpReq *req, int out_fd, int64_t max_bytes,
-                                 uint8_t sha256_out[32], int64_t *bytes_written) {
-    return stream_body_generic(c, req, out_fd, NULL, max_bytes, sha256_out, bytes_written);
+int http_stream_body_to_file_limit(Conn *c, HttpReq *req, ls_file_t out_file, int64_t max_bytes,
+                                   uint8_t sha256_out[32], int64_t *bytes_written) {
+    return stream_body_generic(c, req, out_file, NULL, max_bytes, sha256_out, bytes_written);
 }
 
-int http_stream_body_to_fd(Conn *c, HttpReq *req, int out_fd, uint8_t sha256_out[32], int64_t *bytes_written) {
-    return stream_body_generic(c, req, out_fd, NULL, -1, sha256_out, bytes_written);
+int http_stream_body_to_file(Conn *c, HttpReq *req, ls_file_t out_file, uint8_t sha256_out[32], int64_t *bytes_written) {
+    return stream_body_generic(c, req, out_file, NULL, -1, sha256_out, bytes_written);
 }
 
 bool http_send_response_ex(Conn *c, int code, const char *status, const char *ctype,
@@ -863,23 +548,24 @@ void http_client_resp_free(HttpClientResp *r) {
 static bool client_open_conn(LsCrypto *crypto, SSL_CTX *cctx_override, bool require_trusted,
                              const char *ip, uint16_t port, int timeout_ms,
                              Conn *out_conn, char out_fp[65]) {
-    memset(out_conn, 0, sizeof(*out_conn));
+    out_conn->sock = LS_INVALID_SOCK;
+    out_conn->ssl = NULL;
     if (out_fp) out_fp[0] = '\0';
     SSL_CTX *ctx = cctx_override ? cctx_override : crypto->client_ctx;
     if (!ctx) return false;
 
-    int fd = ls_tcp_connect_timeout(ip, port, timeout_ms);
-    if (fd < 0) return false;
+    ls_sock_t sock = ls_tcp_connect_timeout(ip, port, timeout_ms);
+    if (!ls_sock_valid(sock)) return false;
 
     SSL *ssl = SSL_new(ctx);
     if (!ssl) {
-        close(fd);
+        ls_sock_close(sock);
         return false;
     }
-    SSL_set_fd(ssl, fd);
+    SSL_set_fd(ssl, (int)sock);
     if (SSL_connect(ssl) != 1) {
         SSL_free(ssl);
-        close(fd);
+        ls_sock_close(sock);
         return false;
     }
 
@@ -887,12 +573,12 @@ static bool client_open_conn(LsCrypto *crypto, SSL_CTX *cctx_override, bool requ
     if (!ls_peer_cert_fingerprint(ssl, fp) || (require_trusted && !ls_is_trusted_fp(crypto, fp))) {
         SSL_shutdown(ssl);
         SSL_free(ssl);
-        close(fd);
+        ls_sock_close(sock);
         return false;
     }
 
     if (out_fp) snprintf(out_fp, 65, "%s", fp);
-    out_conn->fd = fd;
+    out_conn->sock = sock;
     out_conn->ssl = ssl;
     return true;
 }
@@ -903,9 +589,9 @@ static void client_close_conn(Conn *c) {
         SSL_free(c->ssl);
         c->ssl = NULL;
     }
-    if (c->fd >= 0) {
-        close(c->fd);
-        c->fd = -1;
+    if (ls_sock_valid(c->sock)) {
+        ls_sock_close(c->sock);
+        c->sock = LS_INVALID_SOCK;
     }
 }
 
@@ -923,7 +609,7 @@ static bool client_read_response(Conn *c, HttpClientResp *resp) {
         if (r <= 0) return false;
         used += (size_t)r;
         buf[used] = '\0';
-        hdr_end = memmem(buf, used, "\r\n\r\n", 4);
+        hdr_end = ls_memmem(buf, used, "\r\n\r\n", 4);
         if (hdr_end) break;
     }
     if (!hdr_end) return false;
@@ -949,9 +635,9 @@ static bool client_read_response(Conn *c, HttpClientResp *resp) {
             *colon = '\0';
             char *val = colon + 1;
             while (*val == ' ' || *val == '\t') val++;
-            if (strcasecmp(cur, "Content-Length") == 0) {
+            if (ls_strcasecmp(cur, "Content-Length") == 0) {
                 content_len = strtoll(val, NULL, 10);
-            } else if (strcasecmp(cur, "Transfer-Encoding") == 0 && strcasestr(val, "chunked")) {
+            } else if (ls_strcasecmp(cur, "Transfer-Encoding") == 0 && ls_strcasestr(val, "chunked")) {
                 chunked = true;
             }
         }
@@ -959,7 +645,8 @@ static bool client_read_response(Conn *c, HttpClientResp *resp) {
     }
 
     if (resp->status_code == 204 || content_len == 0) {
-        resp->body = strdup("");
+        resp->body = malloc(1);
+        if (resp->body) resp->body[0] = '\0';
         resp->body_len = 0;
         return resp->body != NULL;
     }
@@ -1001,7 +688,7 @@ bool http_client_json(LsCrypto *crypto, SSL_CTX *cctx_override, bool require_tru
     if (!client_open_conn(crypto, cctx_override, require_trusted, ip, port, timeout_ms, &c, resp->peer_fp)) {
         return false;
     }
-    set_socket_timeouts(c.fd, timeout_ms > 2000 ? timeout_ms : 5000);
+    ls_sock_set_timeouts(c.sock, timeout_ms > 2000 ? timeout_ms : 5000);
 
     size_t blen = json_body ? strlen(json_body) : 0;
     SBuf req;
@@ -1022,19 +709,24 @@ bool http_client_json(LsCrypto *crypto, SSL_CTX *cctx_override, bool require_tru
     return ok;
 }
 
-bool http_client_upload_fd(LsCrypto *crypto, bool require_trusted,
-                           const char *ip, uint16_t port,
-                           const char *path_and_query, int file_fd, int64_t file_size,
-                           int timeout_ms, int *out_status, char *err_buf, size_t err_sz) {
+bool http_client_upload_file(LsCrypto *crypto, bool require_trusted,
+                             const char *ip, uint16_t port,
+                             const char *path_and_query, ls_file_t file, int64_t file_size,
+                             int timeout_ms, int *out_status, char *err_buf, size_t err_sz) {
     if (out_status) *out_status = 0;
     if (err_buf && err_sz) err_buf[0] = '\0';
 
     Conn c;
     if (!client_open_conn(crypto, NULL, require_trusted, ip, port, timeout_ms, &c, NULL)) {
-        if (err_buf && err_sz) snprintf(err_buf, err_sz, "untrusted peer or unreachable: %s:%u", ip, (unsigned)port);
+        if (err_buf && err_sz) {
+            snprintf(err_buf, err_sz,
+                     LS_TR("отказано в доверии или нет связи с %s:%u",
+                           "untrusted peer or unreachable: %s:%u"),
+                     ip, (unsigned)port);
+        }
         return false;
     }
-    set_socket_timeouts(c.fd, 30000);
+    ls_sock_set_timeouts(c.sock, 30000);
 
     char hdr[1024];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -1045,7 +737,10 @@ bool http_client_upload_fd(LsCrypto *crypto, bool require_trusted,
                         "Connection: close\r\n\r\n",
                         path_and_query, ip, (unsigned)port, (long long)file_size);
     if (hlen <= 0 || !conn_write_all(&c, hdr, (size_t)hlen)) {
-        if (err_buf && err_sz) snprintf(err_buf, err_sz, "failed to send request header");
+        if (err_buf && err_sz) {
+            snprintf(err_buf, err_sz, "%s",
+                     LS_TR("ошибка отправки заголовка", "failed to send request header"));
+        }
         client_close_conn(&c);
         return false;
     }
@@ -1055,21 +750,24 @@ bool http_client_upload_fd(LsCrypto *crypto, bool require_trusted,
         client_close_conn(&c);
         return false;
     }
-    posix_fadvise(file_fd, 0, file_size, POSIX_FADV_SEQUENTIAL);
     int64_t sent = 0;
     bool write_ok = true;
     while (sent < file_size) {
         size_t want = (file_size - sent) > LS_IO_BUF_SIZE ? LS_IO_BUF_SIZE : (size_t)(file_size - sent);
-        ssize_t r = read(file_fd, buf, want);
-        if (r < 0 && errno == EINTR) continue;
+        ssize_t r = ls_file_read(file, buf, want);
         if (r <= 0) {
             write_ok = false;
-            if (err_buf && err_sz) snprintf(err_buf, err_sz, "failed to read file");
+            if (err_buf && err_sz) {
+                snprintf(err_buf, err_sz, "%s", LS_TR("ошибка чтения файла", "failed to read file"));
+            }
             break;
         }
         if (!conn_write_all(&c, buf, (size_t)r)) {
             write_ok = false;
-            if (err_buf && err_sz) snprintf(err_buf, err_sz, "connection dropped during transfer");
+            if (err_buf && err_sz) {
+                snprintf(err_buf, err_sz, "%s",
+                         LS_TR("обрыв соединения при передаче", "connection dropped during transfer"));
+            }
             break;
         }
         sent += r;
@@ -1081,7 +779,7 @@ bool http_client_upload_fd(LsCrypto *crypto, bool require_trusted,
     bool got = write_ok && client_read_response(&c, &resp);
     if (out_status) *out_status = resp.status_code;
     if (!got && write_ok && err_buf && err_sz) {
-        snprintf(err_buf, err_sz, "no response from recipient");
+        snprintf(err_buf, err_sz, "%s", LS_TR("нет ответа от получателя", "no response from recipient"));
     } else if (got && resp.status_code != 200 && err_buf && err_sz) {
         snprintf(err_buf, err_sz, "HTTP %d", resp.status_code);
     }
